@@ -1,0 +1,106 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "MLB® The Show™ 24",
+  "repo": "bengidev/mlb-24-nintendo-wwitch-mac",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "MLB® The Show™ 24 (Base NSP)",
+      "help": "Your legally dumped Nintendo Switch base NSP (0100E2E01C32E000 v0).",
+      "role": "game",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "keys"
+          ]
+        }
+      ],
+      "check": {
+        "ids": [
+          "0100E2E01C32E000"
+        ]
+      }
+    },
+    {
+      "id": "update",
+      "label": "Update 1.0.21 (v1310720 NSP)",
+      "help": "Required 1.0.21 title update NSP (0100E2E01C32E800).",
+      "role": "update",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "keys"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "dlc",
+      "label": "DLC NSP (optional)",
+      "help": "Optional licence-only DLC NSP.",
+      "role": "dlc",
+      "optional": true,
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "nsp"
+          ],
+          "requires": [
+            "keys"
+          ]
+        }
+      ]
+    },
+    {
+      "id": "keys",
+      "label": "Nintendo Switch prod.keys",
+      "help": "Your own prod.keys dumped from your Nintendo Switch.",
+      "role": "key",
+      "formats": [
+        {
+          "type": "file",
+          "extensions": [
+            "keys"
+          ]
+        }
+      ]
+    }
+  ],
+  "prepare": {
+    "program": [
+      "scripts/recomplauncher_prepare.sh"
+    ],
+    "args": [
+      "--game={input:game}",
+      "--update={input:update}",
+      "--dlc={input:dlc}",
+      "--keys={input:keys}",
+      "--data={data}"
+    ],
+    "label": "Building MLB® The Show™ 24 for Apple Silicon",
+    "done": [
+      "{data}/MLB® The Show™ 24.app/Contents/MacOS/nxnative"
+    ]
+  },
+  "start": {
+    "program": [
+      "scripts/recomplauncher_start.sh"
+    ],
+    "args": [
+      "--data={data}"
+    ]
+  },
+  "saves": [
+    "{data}/save"
+  ]
+}

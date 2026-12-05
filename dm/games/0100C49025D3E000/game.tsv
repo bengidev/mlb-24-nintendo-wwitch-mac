@@ -1,0 +1,19 @@
+# EA SPORTS FC 27 (Frostbite, NintendoSDK 22.2.0). Profile written from the survey of the base game, v0.
+title_id	0100C49025D3E000
+program_id	0100C49025D3E000
+name	EA SPORTS FC 27
+ipa	EA-SPORTS-FC-27.ipa
+app_category	games
+build	v0	1.0.0	main=c2a256339b29922415331fab57de2565	sdk=fed212d6e0963706f9f4b16ea5d65879
+package	v0
+shader_versions	v0
+modules	main sdk
+romfs_marker	Data/NX/globals.toc
+mem_used	0x10000000
+mem_reserve	0x140000000
+mem_alias	0x60000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x600000
+shader_groups	/Data/NX/superbundlelayout=superbundle
+shader_note	Frostbite superbundles (CAS chunks), no reader in shader_split.py: the map is empty and the programs are dumped with DM_NVN_SHDUMP
