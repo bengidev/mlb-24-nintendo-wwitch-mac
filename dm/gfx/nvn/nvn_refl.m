@@ -45,30 +45,16 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             id rg = b[@"reg"]; int reg = [rg isKindOfClass:[NSNumber class]] ? [rg intValue] : -1, aid = [b[@"arg_id"] intValue];
             r->aid = (uint16_t)aid; r->reg = reg < 0 ? 0 : (uint16_t)reg;
             NSString *nm = b[@"msl_name"], *ty = b[@"msl_type"];
-            // Ryujinx's fallback for a handle it cannot trace to one slot (handle type 4: <stage>_<t|tb|s|i>_cb0_40000000, declared array<element, n>); the build leaves it without a slot
-            // ('tbuf' / 'tex' with no reg, '?' for the samplers, 'img' for the storage images). Octopath Traveler 0's vertex shaders pick one of several c2 table slots at run time (61 shaders, slots 0-10)
+            // Ryujinx's fallback for a handle it cannot trace to one slot (handle type 4: <stage>_<t|tb|s>_cb0_40000000, declared array<element, n>); the build leaves it without a slot
+            // ('tbuf' / 'tex' with no reg, '?' for the samplers). Octopath Traveler 0's vertex shaders pick one of several c2 table slots at run time (61 shaders, slots 0-10)
             NSString *el; int n = arr_len(ty, &el);
-            // The pool's name carries the format suffix the translator gives an image (cp_i2d_cb0_40000000_) or a bare one, so the marker is searched for, not a suffix: an image pool used to
-            // fall through to the single-slot kinds with no reg and was refused ('has no resolved slot number'), which dropped NBA 2K26's whole bindless compute family
-            NSRange pool = [nm isKindOfClass:[NSString class]] ? [nm rangeOfString:@"_cb0_40000000"] : NSMakeRange(NSNotFound, 0);
-            if (pool.location != NSNotFound && [ty isKindOfClass:[NSString class]] && [ty hasPrefix:@"array<"] && [ty hasSuffix:@">"]) {
+            if ([nm isKindOfClass:[NSString class]] && [nm hasSuffix:@"_cb0_40000000"] && [ty isKindOfClass:[NSString class]] && [ty hasPrefix:@"array<"] && [ty hasSuffix:@">"]) {
                 if (n < 1 || n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n);
-                if ([el hasPrefix:@"sampler"]) { r->kind = NVN_RB_SAMPD; r->n = (uint8_t)n; o->dyn = 1; o->nb++; continue; }
-                if ([el hasPrefix:@"texture_buffer"]) { r->kind = NVN_RB_TEXD; r->dtt = (uint8_t)MTLTextureTypeTextureBuffer; uint8_t tt; dummy_kind(el, &tt, &r->dpf); r->n = (uint8_t)n; o->dyn = 1; o->nb++; continue; }
-                if (!([el hasPrefix:@"texture"] || [el hasPrefix:@"depth"])) FAIL("B binding %s: dynamic handle array of %s", nm.UTF8String, el.UTF8String);
-                if (![el containsString:@"access::"]) { r->kind = NVN_RB_TEXD; dummy_kind(el, &r->dtt, &r->dpf); r->n = (uint8_t)n; o->dyn = 1; o->nb++; continue; }
-                // A storage image pool (an access-qualified element: read / write / read_write) has no array kind: an image is not a texture slot, the replay's IMG binding takes the NVN image
-                // slot number and the shader indexes the array with the handle's image ID (low 20 bits, capped at n - 1), so the pool becomes n single-slot bindings, element k = the image in
-                // slot k. The declared array already occupies argument entries aid .. aid + n - 1, so one entry per element keeps the argument buffer layout (nvn_mtl.m shader_load checks that
-                // the encoded length equals the highest index + 1) and every other kind unchanged
-                int rw = [el containsString:@"access::write"] || [el containsString:@"access::read_write"];
-                for (int k = 0; k < n; k++) {
-                    if (o->nb >= NVN_REFL_MAXB) FAIL("B binding %s: an image pool of %d, over the binding limit %d", nm.UTF8String, n, NVN_REFL_MAXB);
-                    nvn_rbind *q = &o->b[o->nb++];
-                    q->kind = NVN_RB_IMG; q->reg = (uint16_t)k; q->aid = (uint16_t)(aid + k); q->rw = (uint8_t)rw;
-                    q->atom = [b[@"atomic"] boolValue]; dummy_kind(el, &q->dtt, &q->dpf);
-                }
-                continue;
+                if ([el hasPrefix:@"sampler"]) r->kind = NVN_RB_SAMPD;
+                else if ([el hasPrefix:@"texture_buffer"]) { r->kind = NVN_RB_TEXD; r->dtt = (uint8_t)MTLTextureTypeTextureBuffer; uint8_t tt; dummy_kind(el, &tt, &r->dpf); }
+                else if ([el hasPrefix:@"texture"] || [el hasPrefix:@"depth"]) { r->kind = NVN_RB_TEXD; dummy_kind(el, &r->dtt, &r->dpf); }
+                else FAIL("B binding %s: dynamic handle array of %s", nm.UTF8String, el.UTF8String);
+                r->n = (uint8_t)n; o->dyn = 1; o->nb++; continue;
             }
             if ([k isEqualToString:@DMSH_KIND_CBUF]) r->kind = NVN_RB_CBUF;
             else if ([k isEqualToString:@DMSH_KIND_SAMP]) { r->kind = NVN_RB_SAMP;

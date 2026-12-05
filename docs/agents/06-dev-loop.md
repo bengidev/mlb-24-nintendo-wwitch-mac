@@ -8,7 +8,6 @@ One page for people and agents: the tools this repository has for building, runn
 |---|---|---|
 | Pack a game for the Mac | `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` | Extraction, rewriter, shader split and chain, the Mac host; prints the command that runs the game. [A Mac-only build](../development.md#a-mac-only-build-for-development) |
 | A double-clickable app | the same with `--platform mac-app` (adds the offline pipeline archive) | [A Mac app](../development.md#a-mac-app) |
-| A Mac app that carries the shader package instead of the libraries | `dm/mac/pack_app.py <app> … --shader-pkg <build folder>/shader/pkg` | The app compiles the library into `~/Library/Caches/nxnative/<title ID>/` on the player's first launch, with a progress window; 206 MB of package and tools instead of 494 MB of libraries for NBA 2K26. [Shaders built on the first launch](../development.md#shaders-built-on-the-first-launch) |
 | An iPhone build | the same without `--platform` (an unsigned IPA the user sideloads) | [The packing script in detail](../development.md#the-packing-script-in-detail) |
 | Rebuild only the host | `make -C dm/host GAME=<id>` | [Build by hand (Mac)](../development.md#build-by-hand-mac) |
 | Rebuild only the shaders | `DM_GAME=<id> dm/gfx/tools/dmsh_build.py` (after a chain change: `dmsh_chain.py --header` first) | the chain procedure in [AGENTS.md](../../AGENTS.md); [04](04-graphics.md) |

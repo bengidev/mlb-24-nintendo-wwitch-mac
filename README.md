@@ -31,7 +31,7 @@ This repository is [nxnative](https://github.com/seedds/nxnative) (MIT, commit `
 You need:
 
 - a Mac with an Apple Silicon chip (tested on Apple M1 Max, macOS 27.2.1), Xcode with the Metal toolchain (`xcodebuild -downloadComponent MetalToolchain` on first use);
-- `python3` with `lz4`, `capstone`, `fonttools`, `nsz`, `zbic`;
+- `python3` with `lz4`, `capstone`, `fonttools`, `nsz`;
 - .NET SDK (`dotnet`) and `glslang`;
 - **your own** Switch files for MLB® The Show™ 24:
   - Base NSP (`0100E2E01C32E000` `v0`)

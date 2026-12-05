@@ -82,14 +82,6 @@
 
 ## Compressed inputs
 
-### NSO segments compressed with zstd or ZBIC
-
-- **Symptom:** the NSP script's survey stops at `[3/4] survey: code modules` with `[RED] …/extract/ExeFS/main: compressed with zstd (NSO flag bit 7), which this loader does not decode yet`, and a by-hand `dm/tools/nso.py <module> <out.bin>` says the same.
-- **Cause:** NSO flag bit 7 (`NSO_ZSTD`; bits 3 to 5 hold a SHA-256 per segment) marks a segment stored as a zstd frame instead of LZ4, which `nso.py` never decoded. System 22 titles go further: the frame's magic is `ZBIC` (`5a 42 49 43`) rather than `28 b5 2f fd`, and the entropy tables inside it are binary interpolative coded, Nintendo's patched variant of zstd ([Atmosphere's loader](https://github.com/Atmosphere-NX/Atmosphere/blob/master/libraries/libstratosphere/include/stratosphere/ldr/ldr_types.hpp), flag `IsZstd`; commit `0821151` "loader/util: fully implement zstd bic variant"). Prepending the standard magic to a ZBIC frame does not decode it. EA SPORTS FC 27's `main` is such a module: 194.5 MB of text from 4.5 MB stored, its frame header a normal zstd header recording exactly the segment's size, 3,370 blocks.
-- **Fix:** `nso.py` decodes bit 7 segments by the frame's magic: `ZBIC` through the `zbic` PyPI package (a wheel for every CPython from 3.9 to 3.15, macOS arm64 and x86_64 included), a standard frame through `compression.zstd` (Python 3.14+) or `backports.zstd`. A missing package raises an error naming the install line instead of a decode failure. The stored-size guard became format-aware: `ZSTD_MAX_RATIO` (1 << 16) replaces LZ4's 255, because a zstd RLE block loads 128 KB from four bytes. The segment hashes are still checked, so a frame that decodes to the wrong bytes fails as before. `README.md`'s install line and the NSP script's prerequisite check include `zbic`, and `.github/workflows/tests.yml` installs it for the tool tests.
-- **Test:** `test_nso.py` `test_zstd_module_is_zbic` (a synthetic module whose segments are `zbic.compress`ed loads to the same image as an uncompressed one; a body behind the `ZBIC` magic that does not decode, and one whose magic is neither, each report their own error) and `test_zstd_module_as_a_standard_frame` (the same through a plain zstd frame).
-- **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md), the first title here with bit 7 set; its `sdk` and `rtld` are LZ4 as usual.
-
 ### NSZ decompression rejects `--keys`
 
 - **Symptom:** `decompress NSZ` stops immediately with `nsz: error: unrecognized arguments: --keys …`.

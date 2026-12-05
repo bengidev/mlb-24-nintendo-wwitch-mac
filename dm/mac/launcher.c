@@ -154,14 +154,6 @@ int main(int argc, char **argv) {
         alert(name, "The game data inside this app is missing or incomplete (Contents/Resources/romfs.img, Contents/Resources/dm or Contents/MacOS/dmhost): pack it again with build_ipa_from_nsp.py --platform mac-app.");
         return 1;
     }
-    // Shaders come one of two ways and the packer emits one of them: Resources/msl (the compiled library, what every app packed before this one carries) or the split's package with the
-    // tool tree that builds it (Contents/Resources/dm/shader, pack_app.py --shader-pkg --shader-tree), which front_mac.m completes on the first launch. Neither means every 3D panel is black.
-    snprintf(p, sizeof p, "%s/msl", res); int has_msl = !stat(p, &st);
-    snprintf(p, sizeof p, "%s/dm/shader/pkg", res); int has_pkg = !stat(p, &st);
-    if (!has_msl && !has_pkg) {
-        alert(name, "This app carries neither the game's shader libraries (Contents/Resources/msl) nor the shader package it builds them from (Contents/Resources/dm/shader/pkg), so every panel drawn with a shader would stay black: pack it again with scripts/build_ipa_from_nsp.py --platform mac-app (dm/mac/pack_app.py --msl <library dir> or --shader-pkg <package dir> --shader-tree <dm tree>).");
-        return 1;
-    }
     const char *home = getenv("HOME"); if (!home || !*home) return 1;
     char sup[PATH_MAX], save[PATH_MAX], temp[PATH_MAX], logs[PATH_MAX], log[PATH_MAX], prev[PATH_MAX];
     snprintf(sup, sizeof sup, "%s/Library/Application Support/nxnative/%s", home, id);
@@ -187,12 +179,6 @@ int main(int argc, char **argv) {
     if (shown == 2) saved_choices();
     setenv("DM_ROOT", sup, 0); setenv("DM_ROMFS", romfs, 0); setenv("DM_SAVE", save, 0); setenv("DM_TEMP", temp, 0);
     snprintf(p, sizeof p, "%s/msl", res); setenv("DM_MSL_DIR", p, 0);
-    if (!has_msl) {   // the bundle's package instead: the host starts with its own DM_MSL_DIR line overridden to the cache once front_mac.m has completed the library there (dm/host/front_mac.m, sp_prepare)
-        snprintf(p, sizeof p, "%s/dm/shader/pkg", res); setenv("DM_SHADER_PKG", p, 0);
-        snprintf(p, sizeof p, "%s/dm/shader/tree", res); setenv("DM_SHADER_TREE", p, 0);
-        snprintf(p, sizeof p, "%s/Library/Caches/nxnative/%s", home, id); setenv("DM_SHADER_CACHE", p, 0);
-        setenv("DM_GAME", id, 0);   // the profile folder the tools read (dm/games/game.py load(): DM_GAME has no default); the host does not look at it
-    }
     snprintf(p, sizeof p, "%s/font", dm); setenv("DM_FONT_DIR", p, 0);
     snprintf(p, sizeof p, "%s/shader_map.tsv", dm); if (!stat(p, &st)) setenv("DM_NVN_SHMAP", p, 0);
     snprintf(p, sizeof p, "%s/aoc", res); if (!stat(p, &st)) setenv("DM_AOC_DIR", p, 0);

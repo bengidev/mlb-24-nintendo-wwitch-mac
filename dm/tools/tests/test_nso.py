@@ -11,9 +11,6 @@ import unittest
 
 import lz4.block
 
-try: import zbic   # Nintendo's zstd variant (NSO flag bit 7, system 22.0.0+); the test that needs it skips without it
-except ImportError: zbic = None
-
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import nso
@@ -24,17 +21,16 @@ TEXT, RO, DATA = bytes(range(256)) * 20, b'read-only ' * 300, b'\x01\x02' * 0x90
 def page(x): return (x + 0xfff) & ~0xfff
 
 
-def make_nso(segs=(TEXT, RO, DATA), compress=(1, 0, 1), bss=0x5000, codec=None):
-    """An NSO of the three segments, back to back on pages from 0 with their hashes, as Nintendo's tools write them; codec: how a compressed segment is stored when it is not LZ4
-    (zbic.compress or a standard zstd frame), which also sets flag bit 7"""
+def make_nso(segs=(TEXT, RO, DATA), compress=(1, 0, 1), bss=0x5000):
+    """An NSO of the three segments, back to back on pages from 0 with their hashes, as Nintendo's tools write them"""
     hdr, body, mo = bytearray(0x100), b'', 0
     hdr[:4] = b'NSO0'; hdr[0x40:0x60] = bytes(range(0x20))
     for i, s in enumerate(segs):
-        stored = (codec(s) if codec else lz4.block.compress(s, store_size=False)) if compress[i] else s
+        stored = lz4.block.compress(s, store_size=False) if compress[i] else s
         struct.pack_into('<III', hdr, 0x10 + i * 0x10, 0x100 + len(body), mo, len(s)); struct.pack_into('<I', hdr, 0x60 + 4 * i, len(stored))
         hdr[0xa0 + 0x20 * i:0xc0 + 0x20 * i] = hashlib.sha256(s).digest()
         body += stored; mo = page(mo + len(s))
-    struct.pack_into('<I', hdr, 0xc, 0x38 | sum(c << i for i, c in enumerate(compress)) | (0x80 if codec else 0)); struct.pack_into('<I', hdr, 0x3c, bss)
+    struct.pack_into('<I', hdr, 0xc, 0x38 | sum(c << i for i, c in enumerate(compress))); struct.pack_into('<I', hdr, 0x3c, bss)
     return bytearray(hdr + body)
 
 
@@ -132,23 +128,8 @@ class Load(unittest.TestCase):
         d = make_nso(); c = struct.unpack_from('<I', d, 0x68)[0]
         self.error(seg(d, 2, sz=c - 1), 'data segment', 'more than its')   # a compressed one is never larger stored than loaded
 
-    def test_zstd_module_is_zbic(self):   # NSO flag bit 7 (system 22.0.0+): Nintendo's ZBIC, whose entropy tables are binary interpolative coded, so a stock zstd stops in block 1
-        if zbic is None: self.skipTest('pip install zbic')
-        self.assertEqual(nso.load(make_nso(codec=zbic.compress)).image, nso.load(make_nso()).image)
-        d = make_nso(codec=zbic.compress); fo, c = struct.unpack_from('<II', d, 0x10)[0], struct.unpack_from('<I', d, 0x60)[0]
-        d[fo + 4:fo + c] = bytes(c - 4)   # the ZBIC magic over a zeroed frame: no block, so the stream ends before the segment does
-        self.error(flags(d, clear=0x8), 'text segment', 'does not decompress as ZBIC')
-        d = make_nso(codec=zbic.compress); d[0x100:0x104] = b'zstd'
-        self.error(d, 'text segment', 'neither ZBIC nor a zstd frame')
-
-    def test_zstd_module_as_a_standard_frame(self):   # flag bit 7 also covers plain zstd frames, which titles other than Nintendo's own tools write
-        try: from compression import zstd
-        except ImportError:
-            try: from backports import zstd
-            except ImportError: self.skipTest('no compression.zstd (3.14+) or backports.zstd')
-        self.assertEqual(nso.load(make_nso(codec=zstd.compress)).image, nso.load(make_nso()).image)
-
     def test_compression_it_cannot_decode(self):
+        self.error(flags(make_nso(), set_=0x80), 'zstd')
         d, _ = make_nro(); struct.pack_into('<I', d, 0x1c, 2); self.error(d, 'compressed NRO')
 
 

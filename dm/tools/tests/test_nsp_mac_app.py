@@ -166,8 +166,7 @@ class PackReuse(unittest.TestCase):
     def key(self): return Path(self.args.out + '.key')
 
     def assert_reused(self):
-        out = [ln for ln in self.pack().splitlines() if not ln.startswith('step: ')]   # selected_inputs' shader gate reports its steps first
-        self.assertEqual(out, [f'app: {Path(self.args.out).resolve()}, reused (inputs unchanged)'])
+        self.assertEqual(self.pack(), f'app: {Path(self.args.out).resolve()}, reused (inputs unchanged)\n')
         self.clone.assert_not_called()
         self.assertFalse(any('-o' in c or '--sign' in c or c[0] == '/bin/cp' for c in self.commands))
 
@@ -619,7 +618,7 @@ class App(unittest.TestCase):
             a = types.SimpleNamespace(**vars(self.args)); a.pso = str(src); a.out = str(self.tmp / 'NoArchive.app')
             with contextlib.redirect_stdout(io.StringIO()) as o, self.assertRaisesRegex(SystemExit, 'no pipeline archive with its prebuilt.tsv'):
                 pack_app.pack(a)
-            self.assertEqual([ln for ln in o.getvalue().splitlines() if not ln.startswith('step: ')], []); self.assertFalse(Path(a.out).exists())   # the shader gate's steps only
+            self.assertEqual(o.getvalue(), ''); self.assertFalse(Path(a.out).exists())
 
     def test_copies_count_archive(self):   # another volume: the archive's bytes count in the free-space check, which runs before anything is copied
         a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Full.app')
@@ -628,7 +627,7 @@ class App(unittest.TestCase):
         with mock.patch.object(pack_app, 'can_clone', lambda *a: False), mock.patch.object(pack_app, 'tree_bytes', lambda d: 0), \
              mock.patch.object(shutil, 'disk_usage', lambda p: types.SimpleNamespace(free=(1 << 30) + msls + pso - 1)), contextlib.redirect_stdout(io.StringIO()) as o:
             with self.assertRaisesRegex(SystemExit, 'the app needs'): pack_app.pack(a)
-        self.assertEqual([ln for ln in o.getvalue().splitlines() if not ln.startswith('step: ')], []); self.assertFalse(Path(a.out).exists())   # the shader gate's steps only
+        self.assertEqual(o.getvalue(), ''); self.assertFalse(Path(a.out).exists())
 
     def test_each_source_probed(self):   # the RomFS on the app's volume, the rest on another: only the rest counts in the free-space check
         a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Split.app')

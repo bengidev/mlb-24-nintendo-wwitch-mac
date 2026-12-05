@@ -27,21 +27,13 @@ bss = MOD.bss
 # Every jump between the patch area and the code is a B (±128 MB). A patch area appended after the image (with bss) cannot reach the code when it would start beyond 112 MB (leaving 16 MB for the patch area): Metroid Dread's main has about 1.8 GB of bss (the engine's static heap); Engage's main starts its patch area at about 103 MB and keeps it after the image.
 # The patch area then sits FRONT bytes before the module base (PATCH_OFF is negative), and the output file holds only text + ro + data (FILE_IMAGE_LEN) followed by the patch area; the loader supplies zero pages for bss and the key page (IMAGE_SIZE is the whole image).
 # The key page stays after bss (the patch area reaches it through ADRP, ±4 GB). Modules below the limit produce output byte-identical to before
-# A text segment longer than one area reaches (EA SPORTS FC 27: 185 MB) has no single place within ±128 MB of every site: TWO areas then, the sites below SPLIT in one before the base and the rest in
-# another after the image, and the output file holds text + ro + data (FILE_IMAGE_LEN), the low half and then the high half (PATCH_OFF_HI / PATCH_SIZE / PATCH_SIZE_HI in the fixups header)
 NEAR_PATCH_OFF = ((((len(MOD.image) + bss + 0x3FFF) & ~0x3FFF) + 0x4000 + 0xFFFF) & ~0xFFFF)   # where an appended patch area would start (as in the else branch below)
 FAR, FRONT = NEAR_PATCH_OFF > 0x7000000, 0x2000000
 # A text segment that ends within 32 MB of the ±128 MB reach (Monster Hunter Rise: 125.3 MB of text) puts the patch area right before the base instead. Its stubs follow the sites in address
 # order, so the last site's stub ends up about as far from it as the text is long. The first pass tries the gap that keeps every site in reach; when the patch area does not fit there
 # (Monster Hunter Rise: 3.6 MB), the rewriter runs again with exactly the size it needs (DM_PATCH_FRONT, set only by that rerun) and B() checks every branch
 BIG_TEXT = FAR and MOD.text_end + FRONT > 0x8000000 - 0x10000
-# A text segment longer than one area can reach (EA SPORTS FC 27: 185 MB) leaves no gap before the base to put the area in: FRONT comes out negative, and an area appended after the image reaches
-# neither the first sites (more than 128 MB below it) nor the last ones. Two areas then: the sites below SPLIT are patched before the base, the rest after the image, and SPLIT sits where both halves
-# are equally far from their area ((REACH + LOW_CAP) / 2 here), so every branch stays inside ±128 MB. Stubs are emitted in address order within a group, so a site's stub and the site stay close
-LOW_CAP = 0x800000   # what the low half may hold (the rerun below raises it when a build needs more)
-TWO = BIG_TEXT and MOD.text_end + 0x10000 + LOW_CAP > 0x8000000
-if TWO: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or LOW_CAP
-elif BIG_TEXT: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or (0x8000000 - 0x10000 - MOD.text_end) & ~0xFFFF
+if BIG_TEXT: FRONT = int(os.environ.get('DM_PATCH_FRONT', '0'), 0) or (0x8000000 - 0x10000 - MOD.text_end) & ~0xFFFF
 IMG = MOD.image
 if not FAR: IMG.extend(bytes(bss))
 TEXT_END = MOD.text_end
@@ -50,13 +42,10 @@ if FAR:
     FILE_IMAGE_LEN = (len(IMG) + 0x3FFF) & ~0x3FFF
     KEY_PAGE_OFF = (len(IMG) + bss + 0x3FFF) & ~0x3FFF
     IMAGE_SIZE, PATCH_OFF = KEY_PAGE_OFF + 0x4000, -FRONT
-    SPLIT = (NEAR_PATCH_OFF - FRONT) // 2 if TWO else 0   # the first text address patched in the area after the image
 else:
     KEY_PAGE_OFF = (len(IMG) + 0x3FFF) & ~0x3FFF
     IMG.extend(bytes(0x4000))
     PATCH_OFF = (len(IMG) + 0xFFFF) & ~0xFFFF
-two_assert = 'two patch areas need the area after the image'
-assert not TWO or FAR, two_assert
 
 # ---- Registered patches of particular builds, keyed by NSO build ID: dm/tools/sdk_patches.py (Nintendo SDK module builds, which several games can ship) and dm/games/<id>/patches.py
 # (a game's own modules: its profile's builds). Every file is loaded, whatever the game, so a module gets the patches of its build wherever it comes from; a build ID claimed twice stops the rewrite.
@@ -139,23 +128,15 @@ KEYS = {'K18': 508, 'KTLS': 509, 'KTLR': 510, 'KGATE': 511}
 KEY_INDEX = {k: i for i, k in enumerate(('K18', 'KTLS', 'KTLR', 'KGATE'))}
 
 md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
-patch = [bytearray()] if not TWO else [bytearray(), bytearray()]   # per area: the sites below SPLIT fill the first, the rest the second
-AREA_OFF = [PATCH_OFF] if not TWO else [PATCH_OFF, NEAR_PATCH_OFF]
-CUR = [0]
-fix = []; gates = []; stats = {}
+patch = bytearray(); fix = []; gates = []; stats = {}
 def stat(k): stats[k] = stats.get(k, 0) + 1
-def here(): return AREA_OFF[CUR[0]] + len(patch[CUR[0]])
-def adr(area, idx): return AREA_OFF[area] + idx
-def patched(): return sum(len(b) for b in patch)
-def use_area(addr):
-    """Pick the area a block for the text address addr goes in: the copy it is entered from, and every branch inside it, must stay within B()'s ±128 MB."""
-    if TWO: CUR[0] = 0 if addr < SPLIT else 1
+def here(): return PATCH_OFF + len(patch)
 def emit(w, kind=None):
-    if kind: fix.append((CUR[0], len(patch[CUR[0]]), kind))
-    patch[CUR[0]].extend(struct.pack('<I', w & 0xFFFFFFFF))
+    if kind: fix.append((len(patch), kind))
+    patch.extend(struct.pack('<I', w & 0xFFFFFFFF))
 
 def emit_key_addr(reg, kind):
-    fix.append((CUR[0], len(patch[CUR[0]]), kind)); emit(ADRP(reg, here(), KEY_PAGE_OFF)); emit(LDRX(reg, reg, KEY_INDEX[kind]))
+    fix.append((len(patch), kind)); emit(ADRP(reg, here(), KEY_PAGE_OFF)); emit(LDRX(reg, reg, KEY_INDEX[kind]))
 
 def emit_slot_addr(base, key_reg, kind):
     emit_key_addr(key_reg, kind); emit(ADDR(base, base, key_reg))
@@ -1055,12 +1036,11 @@ if far_into:   # functions analysed in pieces (pieces above): their far b / bl, 
 
 def put_branch(at, to): struct.pack_into('<I', IMG, at, B(at, to))
 for wseg in windows:
-    use_area(wseg[0].address); st, lo, hi = site_window(wseg); stat('window'); put_branch(lo, st)
+    st, lo, hi = site_window(wseg); stat('window'); put_branch(lo, st)
 for parts in retries:
-    use_area(parts[0][0][0].address); st = site_retry_window(parts); stat('retry_window'); put_branch(parts[0][0][0].address, st)
+    st = site_retry_window(parts); stat('retry_window'); put_branch(parts[0][0][0].address, st)
 for a in sorted(kinds):
     if a in done: continue
-    use_area(a)
     k, arg = kinds[a]
     ins = dis(struct.unpack_from('<I', IMG, a)[0], a)
     if k == 'x18':
@@ -1111,7 +1091,7 @@ for off, oid, ow, why in obs:
     after_bl = off >= 4 and struct.unpack_from('<I', IMG, off - 4)[0] >> 26 == 0x25
     assert off in set(starts) or after_bl or scratch_dead(off), f'observation gate neither at a function entry, after a bl nor before a call with x9–x17 unread {off:#x}'
     assert off < TEXT_END and off not in kinds and not any(lo <= off < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'observation gate conflicts with a rewrite site {off:#x}'
-    use_area(off); put_branch(off, site_obs(off, oid, w)); stat('obs')
+    put_branch(off, site_obs(off, oid, w)); stat('obs')
 
 # ---- Address regions (every module that defines the SDK's VammManager: sdk) ----
 # Three observation gates, found by the SDK's own symbols in any build, let the host keep the table of address regions (hle_svc.c "Address regions"): the alias region space each takes,
@@ -1153,7 +1133,7 @@ def stdalloc_gates():
         out.append((off, OBS_STDALLOC_INIT, f'{struct.unpack_from("<I", IMG, off)[0]:08x}', f'StandardAllocator::Initialize(void *, size_t{", bool" if name.endswith("b") else ""}) entry: the size in x2, capped when the address in x1 is null'))
     return out
 region_obs += stdalloc_gates()
-for off, oid, ow, why in region_obs: use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16))); stat('obs')
+for off, oid, ow, why in region_obs: put_branch(off, site_obs(off, oid, int(ow, 16))); stat('obs')
 obs += region_obs
 
 # ---- Frame step in whole vsyncs (the mains whose patch file has FRAME_STEP: The Legend of Zelda: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0, Hyrule Warriors: Age of Calamity 1.3.0,
@@ -1172,7 +1152,6 @@ FRAME_STEP = PATCHES['FRAME_STEP']
 FS_STATE_OFF = 0
 RENDER_SCALE = 0   # 1 = the build has a render-scale stub (state +0x10): the fixups table says so (RENDER_SCALE), and the iOS launcher offers the setting (dm/games/settings.tsv)
 if BUILD_ID in FRAME_STEP and NAME == 'main':
-    assert not TWO, 'frame step stubs are not placed across two patch areas'
     FS_STATE_OFF = KEY_PAGE_OFF + 0x4000
     if FAR:
         # The loader supplies zero-filled BSS/key pages for a front patch area.
@@ -1431,36 +1410,35 @@ def spin_region1(T, bes, ban, stores):
     return {'T': T, 'R': sorted(R), 'nodes': nodes, 'valid': valid}
 def spin_emit(g):
     T, R, nodes, valid = g['T'], g['R'], g['nodes'], g['valid']
-    A = CUR[0]   # one region: its copy and every branch inside it stay in the area of its head
     cpy, fixes, tramp = {}, [], {}
     for i, a in enumerate(R):
         n = nodes[a]; cpy[a] = here(); x = n['ins'][0]
         if n['kind'] == 'rmw':
             for y in n['ins'][:3]: emit(struct.unpack('<I', y.bytes)[0])
-            fixes.append((A, len(patch[A]), n['ins'][3], a)); emit(0)         # retry: the copy's exclusive load
+            fixes.append((len(patch), n['ins'][3], a)); emit(0)         # retry: the copy's exclusive load
         elif n['kind'] in ('acq', 'rel'):   # copied as they are: their branches stay inside the sequence
             cpy[a] = here() + 4 * n['pre']
             for y in n['ins']: emit(struct.unpack('<I', y.bytes)[0])
         elif n['kind'] == 'tst':   # its branch back goes to the original loop, which passes its own spin gate when it is a spin wait itself
             for y in n['ins'][:2]: emit(struct.unpack('<I', y.bytes)[0])
-            fixes.append((A, len(patch[A]), n['ins'][2], ('orig', a))); emit(0)
+            fixes.append((len(patch), n['ins'][2], ('orig', a))); emit(0)
         elif n['kind'] == 'pc':
             rd, tgt = num(spin_norm(x.reg_name(x.operands[0].reg))), x.operands[1].imm
             emit(ADRP(rd, here(), tgt))
             if x.mnemonic == 'adr': emit(ADDI(rd, rd, tgt & 0xFFF))
-        elif n['kind'] == 'br': fixes.append((A, len(patch[A]), x, None)); emit(0)
+        elif n['kind'] == 'br': fixes.append((len(patch), x, None)); emit(0)
         else: emit(struct.unpack('<I', x.bytes)[0])
         if not (n['kind'] == 'br' and x.mnemonic == 'b'):
             ft = a + 4 * (len(n['ins']) - n.get('pre', 0))
-            if not (i + 1 < len(R) and R[i + 1] == ft): fixes.append((A, len(patch[A]), None, ft)); emit(0)   # the next instruction is not the next one copied
+            if not (i + 1 < len(R) and R[i + 1] == ft): fixes.append((len(patch), None, ft)); emit(0)   # the next instruction is not the next one copied
     pause = here()
     emit(STP_PRE(29, 30, 31, -16)); emit_gate_call(); emit(BLR(30)); ret = here(); emit(LDP_POST(29, 30, 31, 16))
     gates.append((ret, 'spin', 0, T)); emit(B(here(), cpy[T]))
     def out(t):   # an exit taken by a conditional branch: through a b next to the copy
         if t not in tramp: tramp[t] = here(); emit(B(here(), t))
         return tramp[t]
-    for A_, idx, x, info in fixes:
-        pc = adr(A_, idx)
+    for idx, x, info in fixes:
+        pc = PATCH_OFF + idx
         if x is None: w = B(pc, cpy.get(info, info))
         elif isinstance(info, tuple): w = spin_rebranch(x, pc, out(info[1]))
         elif info is not None: w = spin_rebranch(x, pc, cpy[info])
@@ -1468,7 +1446,7 @@ def spin_emit(g):
             t, cond = x.operands[-1].imm, x.mnemonic != 'b'
             d = pause if t == T and x.address in valid else cpy[t] if t in cpy and t != T else out(t) if cond else t
             w = spin_rebranch(x, pc, d)
-        struct.pack_into('<I', patch[A_], idx, w)
+        struct.pack_into('<I', patch, idx, w)
     for b in sorted(valid):   # the original back-edges enter the copy
         x = nodes[b]['ins'][0]
         if x.mnemonic == 'b': put_branch(b, cpy[T])
@@ -1476,37 +1454,27 @@ def spin_emit(g):
     stat('spin')
 spin_regions = [g for g in (spin_region(T, spin_cand[T]) for T in sorted(spin_cand)) if g]   # all found on the unchanged image first: emitting patches back-edges
 spin_sites = [(g['T'], sorted(g['valid']), sum(len(g['nodes'][a]['ins']) for a in g['R'])) for g in spin_regions]
-for g in spin_regions: use_area(g['T']); spin_emit(g)
+for g in spin_regions: spin_emit(g)
 if os.environ.get('DM_SPIN_LIST'):
     for T, bes, n in spin_sites: print(f'{NAME} spin wait {T:#x} ({n} instructions), back-edges ' + ' '.join(f'{b:#x}' for b in bes))
 
 os.makedirs(outdir, exist_ok=True)
 P = lambda ext: os.path.join(outdir, f'{NAME}.{ext}')
 if FAR:   # patch area before the base: file = text + ro + data (padded to 16K) + patch area
-    if BIG_TEXT and not TWO and len(patch[0]) > FRONT - 0x4000 and 'DM_PATCH_FRONT' not in os.environ:
-        need = (len(patch[0]) + 0x4000 + 0xFFFF) & ~0xFFFF
-        print(f'{NAME}: patch area of {len(patch[0]):#x} bytes does not fit in {FRONT:#x} before the base; rewriting again with {need:#x}', flush=True)
+    if BIG_TEXT and len(patch) > FRONT - 0x4000 and 'DM_PATCH_FRONT' not in os.environ:
+        need = (len(patch) + 0x4000 + 0xFFFF) & ~0xFFFF
+        print(f'{NAME}: patch area of {len(patch):#x} bytes does not fit in {FRONT:#x} before the base; rewriting again with {need:#x}', flush=True)
         os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, DM_PATCH_FRONT=hex(need)))
-    if TWO and len(patch[0]) > FRONT - 0x4000 and 'DM_PATCH_FRONT' not in os.environ:
-        need = (len(patch[0]) + 0x4000 + 0xFFFF) & ~0xFFFF
-        print(f'{NAME}: the low half of the patch area ({len(patch[0]):#x} bytes) does not fit in {FRONT:#x} before the base; rewriting again with {need:#x}', flush=True)
-        os.execve(sys.executable, [sys.executable] + sys.argv, dict(os.environ, DM_PATCH_FRONT=hex(need)))
-    assert len(patch[0]) <= FRONT - 0x4000, f'patch area of {len(patch[0]):#x} bytes does not fit in the {FRONT:#x} before the base'
-    if TWO:   # two areas: the file holds the image, then the low half, then the high half; the loader places each at its own address
-        assert SPLIT + FRONT <= 0x8000000 and NEAR_PATCH_OFF + len(patch[1]) - SPLIT <= 0x8000000, 'two patch areas do not stay within the ±128 MB of their sites'
-        PATCH_SIZE = (len(patch[0]) + 0x3FFF) & ~0x3FFF; PATCH_SIZE_HI = (len(patch[1]) + 0x3FFF) & ~0x3FFF
-        open(P('patched.bin'), 'wb').write(IMG + bytearray(FILE_IMAGE_LEN - len(IMG)) + patch[0] + bytearray(PATCH_SIZE - len(patch[0])) + patch[1] + bytearray(PATCH_SIZE_HI - len(patch[1])))
-    else:
-        open(P('patched.bin'), 'wb').write(IMG + bytearray(FILE_IMAGE_LEN - len(IMG)) + patch[0])
+    assert len(patch) <= FRONT - 0x4000, f'patch area of {len(patch):#x} bytes does not fit in the {FRONT:#x} before the base'
+    open(P('patched.bin'), 'wb').write(IMG + bytearray(FILE_IMAGE_LEN - len(IMG)) + patch)
 else:
-    open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch[0])
+    open(P('patched.bin'), 'wb').write(IMG + bytearray(PATCH_OFF - len(IMG)) + patch)
 import hashlib
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
     for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     if FAR: f.write(f'# IMAGE_SIZE\t{IMAGE_SIZE:#x}\n# FILE_IMAGE_LEN\t{FILE_IMAGE_LEN:#x}\n')   # patch area before the base (negative PATCH_OFF): whole image size, length of the image part of the file
-    if TWO: f.write(f'# SPLIT\t{SPLIT:#x}\n# PATCH_SIZE\t{PATCH_SIZE:#x}\n# PATCH_OFF_HI\t{NEAR_PATCH_OFF:#x}\n# PATCH_SIZE_HI\t{PATCH_SIZE_HI:#x}\n')   # text too long for one area: the sites below SPLIT are patched before the base, the rest after the image
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if RENDER_SCALE: f.write('# RENDER_SCALE\t1\n')   # a render-scale stub reads state +0x10 (the loader ignores the key; dm/games/settings.py offers the setting by it)
@@ -1530,5 +1498,5 @@ with open(P('cuts.tsv'), 'w') as f:
 with open(P('obs.tsv'), 'w') as f:
     f.write(f'# BUILD_ID\t{BUILD_ID}\n')
     for off, oid, ow, why in obs: f.write(f'{off:#x}\t{oid}\t{ow}\t{why}\n')
-print(NAME, stats, 'cuts', len(cuts), 'obs', len(obs), 'patch', patched(), 'PATCH_OFF', hex(PATCH_OFF), 'slot_refs', len(fix), 'gates', len(gates), *(('SPLIT', hex(SPLIT), 'PATCH_OFF_HI', hex(NEAR_PATCH_OFF)) if TWO else ()))
+print(NAME, stats, 'cuts', len(cuts), 'obs', len(obs), 'patch', len(patch), 'PATCH_OFF', hex(PATCH_OFF), 'slot_refs', len(fix), 'gates', len(gates))
 if DATA_BLOCKS: print(NAME, 'data blocks left alone:', ', '.join(f'{s:#x}..{e:#x}' for s, e in DATA_BLOCKS))

@@ -196,9 +196,6 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FILE_IMAGE_LEN")) m->file_image_len = v;
         else if (!strcmp(key, "KEY_PAGE_OFF")) m->key_page_off = v;
         else if (!strcmp(key, "KEY_PAGE_SIZE")) m->key_page_size = v;
-        else if (!strcmp(key, "PATCH_OFF_HI")) m->patch_off_hi = v;
-        else if (!strcmp(key, "PATCH_SIZE")) m->patch_size = v;
-        else if (!strcmp(key, "PATCH_SIZE_HI")) m->patch_size_hi = v;
         else if (!strcmp(key, "TEXT_END")) m->text_end = v;
         else if (!strcmp(key, "RO_OFF")) m->ro_off = v;
         else if (!strcmp(key, "DATA_OFF")) m->data_off = v;
@@ -216,8 +213,6 @@ static void read_layout(module_t *m, const char *dir) {
         die("%s: the output comes from an old rewriter; rewrite the modules again with dm/tools/patch_nso.py", path);
     if (m->patch_off < 0 && (!m->image_size || !m->file_image_len || m->file_image_len % 0x4000 || m->patch_off % 0x4000 || m->key_page_off + m->key_page_size > m->image_size))
         die("%s: patch area before the base, but IMAGE_SIZE / FILE_IMAGE_LEN missing or wrong", path);
-    if (m->patch_off_hi && (!m->patch_off_hi || m->patch_off_hi % 0x4000 || m->patch_off_hi < m->image_size || m->patch_size % 0x4000 || m->patch_size_hi % 0x4000))
-        die("%s: a second patch area, but PATCH_OFF_HI / PATCH_SIZE / PATCH_SIZE_HI missing or wrong", path);
 }
 
 // Frame step state (the page after the key page, read-write; layout in patch_nso.py FRAME_STEP): the rewriter's stubs step the game by the host's whole vsyncs capped at this
@@ -574,27 +569,17 @@ static void map_image(module_t *m, const char *dir) {
     size_t sz; uint8_t *raw = slurp(path, &sz);
     if (m->patch_off < 0) {
         // Patch area before the base: file = the first part of the image (text + ro + data) + patch area; bss and the key page are anonymous zero pages. The gap from the patch area's end to the base is left inaccessible (PROT_NONE)
-        // A text too long for one area's reach (patch_nso.py TWO) has a second area after the image: the file holds the low half after FILE_IMAGE_LEN and the high half after it, and PATCH_SIZE / PATCH_SIZE_HI give their lengths
-        uint64_t pre = (uint64_t)-m->patch_off, fl = m->file_image_len, hi = m->patch_off_hi ? m->patch_size_hi : 0, lo = m->patch_off_hi ? m->patch_size : (sz > fl ? (sz - fl + 0x3FFF) & ~0x3FFFull : 0);
+        uint64_t pre = (uint64_t)-m->patch_off, fl = m->file_image_len;
         if (sz < fl) die("%s is shorter than FILE_IMAGE_LEN %#llx", path, (unsigned long long)fl);
-        if (hi && sz - fl < lo + hi) die("%s is shorter than its two patch areas (%#llx bytes)", path, (unsigned long long)(lo + hi));
-        m->patch_len = lo;
+        m->size = m->image_size; m->patch_len = (sz - fl + 0x3FFF) & ~0x3FFFull;
         if (m->patch_len > pre) die("%s patch area of %#llx bytes does not fit in the %#llx before the base", path, (unsigned long long)m->patch_len, (unsigned long long)pre);
-        m->size = m->image_size; if (hi && m->patch_off_hi + hi > m->size) m->size = m->patch_off_hi + hi;
         uint8_t *a = mmap(NULL, pre + m->size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
         if (a == MAP_FAILED) die("%s mmap %#llx", m->name, (unsigned long long)(pre + m->size));
         m->base = a + pre;
-        memcpy(m->base, raw, fl);
-        if (lo) memcpy(a, raw + fl, sz - fl < lo ? sz - fl : lo);
-        if (hi) memcpy(m->base + m->patch_off_hi, raw + fl + lo, hi);
-        free(raw); install_key_page(m);
+        memcpy(m->base, raw, fl); memcpy(a, raw + fl, sz - fl); free(raw); install_key_page(m);
         uint64_t rx = (m->text_end + 0x3FFF) & ~0x3FFFull;
         if (mprotect(m->base, rx, PROT_READ | PROT_EXEC)) die("%s mprotect text", m->name);
-        if (lo && mprotect(a, lo, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
-        if (hi) {
-            if (mprotect(m->base + m->patch_off_hi, hi, PROT_READ | PROT_EXEC)) die("%s mprotect second patch area", m->name);
-            if (m->patch_off_hi > m->image_size && mprotect(m->base + m->image_size, m->patch_off_hi - m->image_size, PROT_NONE)) die("%s mprotect second gap", m->name);
-        }
+        if (mprotect(a, m->patch_len, PROT_READ | PROT_EXEC)) die("%s mprotect patch", m->name);
         if (pre > m->patch_len && mprotect(a + m->patch_len, pre - m->patch_len, PROT_NONE)) die("%s mprotect gap", m->name);
         return;
     }

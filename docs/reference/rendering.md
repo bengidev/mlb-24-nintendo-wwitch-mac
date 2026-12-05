@@ -123,13 +123,6 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_image_type` tests 2D and single-slice 2D mip views bound to `texture2d_array<float, access::write>` slots and verifies the written texels (`check_t_image_type`: 26 checks, 0 failed).
 - **Found on:** [MLB® The Show™ 24](../../dm/games/0100E2E01C32E000/README.md): crowd indirect-draw visibility updates in compute shaders.
 
-### A sampled format view's upgrade ends the draw's own pass
-
-- **Symptom:** `[dm] CRASH sig=11 addr=0x7bc pc=-[AGXG13XFamilyRenderContext_mtlnext drawPrimitives:vertexStart:vertexCount:]+0x40` — the process dies inside the Metal driver on a draw that is otherwise well-formed, with no message from `MTL_DEBUG_LAYER=1` and no red line naming that draw.
-- **Cause:** a sampled texture that needs `MTLTextureUsagePixelFormatView` gets the usage on its first bind, and that upgrade copies the texture in the copy encoder, which ends whatever render pass is open (`blit_raw` → `rp_end`). The texture a sampled slot reads is the draw's state (`S.tex[stage][reg]`, set by `nvnDrawTextureSetTexture`, or a handle in a uniform buffer), so no prepare pass over the program can resolve it before the pass opens: the upgrade runs inside `encode_args`, after the draw opened its encoder, and the draw then encodes its primitives on the ended encoder. Metal 4 does not check this: the encoder's AGX context is released, `drawPrimitives` loads the NULL ivar and faults at `+0x7bc`. Image bindings escape it because `image_prepare` upgrades them before the pass opens.
-- **Fix:** `draw_` compares the encoder it captured with the live one after its bindings and, if the pass was ended underneath it, ends it and encodes the draw again in a fresh pass (`nvn_mtl.m`). The upgrade happens once per texture and the upgraded texture carries the usage, so the retry no longer ends a pass and terminates; a depth guard with a red line covers a repeated split. Cost: one discarded pass per upgraded texture.
-- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md) — the first draw of the 1212-draw 4× multisample scene, sampling an `ASTC_8x6` texture through its `ASTC_8x6_sRGB` view (a pair `g_pfv_srgb` does not list, so `tex_need_pfv` upgrades it). Details: [notes/nba2k26-vertex-crash.md](../notes/nba2k26-vertex-crash.md).
-
 ### Buffer textures read by 1D integer fetches (row wrap)
 
 - **Symptom:** `texture type mismatch: shader declares 2, texture is 9`; the slot read 0.

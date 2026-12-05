@@ -206,14 +206,6 @@ To enroll a cut for any game's own module:
 - **Fix:** when the text ends within 32 MB of the reach (`BIG_TEXT`), the patch area goes right before the base: the stubs follow the sites in address order, so each site's stub is about as far from it as the text is long. The first pass tries the gap that keeps every site in reach (2.6 MB here); when the patch area is larger (3.6 MB, 34,322 sites), the rewriter runs itself again with exactly that size (`DM_PATCH_FRONT`, set only by the rerun) and `B()` checks every branch.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) `main`: 125.3 MB of text.
 
-### Two patch areas for a text longer than the reach
-
-- **Symptom:** `B()` range assertion in `site_window`, after `patch area of … bytes does not fit in -0x… before the base; rewriting again with 0x…` and a `DM_PATCH_FRONT` that came out negative.
-- **Cause:** nothing within ±128 MB of a 194.5 MB text segment is outside the image: before the base reaches only the first sites, after the image only the last ones, and the entry branch into a stub (`put_branch`) and the exit branches out of it are both plain `B`. A gate call would give the exits unlimited reach but cannot place the copy.
-- **Fix:** the sites below `SPLIT` are patched in a low area `FRONT` bytes before the base and the rest in a high area just after the image (`NEAR_PATCH_OFF`). `SPLIT = (NEAR_PATCH_OFF - FRONT) // 2` puts both halves the same distance from their area, `(NEAR_PATCH_OFF + FRONT) / 2`. `patched.bin` holds text + ro + data, the low half, then the high half; the fixups header adds `SPLIT`, `PATCH_SIZE`, `PATCH_OFF_HI` and `PATCH_SIZE_HI`, and the loader maps each half at its own address (`dm/host/loader.c`). The rewriter picks the area per stub with `use_area(addr)`. Frame-step stubs and the iOS embedding do not support two areas yet and stop with a message.
-- **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) `main`: 185 MB of text in a 233 MB image.
-- **Check:** every other module's output is byte-identical to before (FC 27's `sdk`).
-
 ## Cuts and observation gates
 
 ### Observation gates where x9–x17 are dead

@@ -64,46 +64,6 @@ int main(void) { @autoreleasepool {
             }
             printf("%-60s %s\n", "B fragment ps_models_p#0: 44 bindings (incl. support / c1 / driver section / storage buffer pointers)", fail == f1 ? "✓" : "✗");
         } }
-    {   int f1 = fail;   // an image pool (Ryujinx's bindless fallback for a storage image, NBA 2K26 cp_i2d_cb0_40000000_ / cp_i2da_cb0_40000000_): n single-slot bindings, one argument entry each
-        NSDictionary *j = @{@"route": @"B", @"bindings": @[
-            @{@"kind": @"ubo_ptr", @"reg": @0, @"arg_id": @0, @"msl_name": @"cp_s0", @"msl_type": @"constant _15*"},
-            @{@"kind": @"tex", @"reg": [NSNull null], @"arg_id": @1, @"msl_name": @"cp_t2dms_cb0_40000000", @"msl_type": @"array<texture2d_ms<float>, 32>"},
-            @{@"kind": @"?", @"reg": [NSNull null], @"arg_id": @33, @"msl_name": @"cp_s_cb0_40000000", @"msl_type": @"array<sampler, 32>"},
-            @{@"kind": @"img", @"reg": [NSNull null], @"arg_id": @65, @"msl_name": @"cp_i2d_cb0_40000000_", @"msl_type": @"array<texture2d<float, access::write>, 32>"}]};
-        check("B image pool: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
-        check("B image pool: one binding per element", 35, r.nb);
-        check("B image pool: texture pool unchanged (TEXD)", NVN_RB_TEXD, r.b[1].kind);
-        check("B image pool: sampler pool unchanged (SAMPD)", NVN_RB_SAMPD, r.b[2].kind);
-        check("B image pool: element 0 kind", NVN_RB_IMG, r.b[3].kind);
-        check("B image pool: element 0 image slot", 0, r.b[3].reg);
-        check("B image pool: element 0 argument entry", 65, r.b[3].aid);
-        check("B image pool: element 0 written", 1, r.b[3].rw);
-        check("B image pool: element 0 dummy texture type 2D", 2, r.b[3].dtt);
-        check("B image pool: element 0 dummy pixel class float", NVN_DPF_FLOAT, r.b[3].dpf);
-        check("B image pool: element 31 image slot", 31, r.b[34].reg);
-        check("B image pool: element 31 argument entry = the array's last entry", 96, r.b[34].aid);
-        check("B image pool: dynamic (the shader also has texture and sampler pools)", 1, r.dyn);
-        printf("%-60s %s\n", "B image pool: 32 elements → 32 single-slot image bindings at entries 65-96", fail == f1 ? "✓" : "✗");
-    }
-    {   int f1 = fail;   // an image pool alone: no TEXD / SAMPD, so no tex_dyn_slots profile requirement (the profile gate must not fire on it)
-        NSDictionary *j = @{@"route": @"B", @"bindings": @[
-            @{@"kind": @"img", @"reg": [NSNull null], @"arg_id": @0, @"msl_name": @"cp_i2da_cb0_40000000_", @"msl_type": @"array<texture2d_array<uint, access::read_write>, 32>", @"atomic": @YES},
-            @{@"kind": @"img", @"reg": [NSNull null], @"arg_id": @32, @"msl_name": @"cp_i2d_cb0_40000000_", @"msl_type": @"array<texture2d<float, access::read>, 32>"}]};
-        check("B image pool only: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
-        check("B image pool only: 64 bindings", 64, r.nb);
-        check("B image pool only: not dynamic (no profile key needed)", 0, r.dyn);
-        check("B image pool only: element 0 texture type 2D array", MTLTextureType2DArray, r.b[0].dtt);
-        check("B image pool only: element 0 unsigned pixel class", NVN_DPF_UINT, r.b[0].dpf);
-        check("B image pool only: element 0 atomic flag", 1, r.b[0].atom);
-        check("B image pool only: read_write element written", 1, r.b[0].rw);
-        check("B image pool only: read-only element not written", 0, r.b[32].rw);
-        check("B image pool only: second pool element 0 at entry 32", 32, r.b[32].aid);
-        printf("%-60s %s\n", "B image pool only: no tex_dyn_slots requirement, atomics and read-only elements kept", fail == f1 ? "✓" : "✗");
-    }
-    {
-        NSDictionary *b3 = @{@"route": @"B", @"bindings": @[@{@"kind": @"img", @"reg": [NSNull null], @"arg_id": @0, @"msl_name": @"cp_x_cb0_40000000", @"msl_type": @"array<float4, 32>"}]};
-        check("B pool of a non-handle type fails", 1, nvn_refl_from_json(b3, &r, err, sizeof err) != 0);
-    }
     {   NSDictionary *j = load("54f730a6c0efc118_b");
         if (j) { int f1 = fail;
             check("B vertex: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));

@@ -6,14 +6,10 @@
 # and dm/ (the rewritten modules and their rewriter tables, nro.tsv, the profile's shader_map.tsv / pso_manifest.tsv / c1_full.tsv / cb_extent.tsv / shader_pairs.tsv / pso_pairs.tsv, font/, env.txt,
 # launcher.json: the game's launcher settings, dm/games/settings.py, which the settings window and Mac front ends show),
 # plus AppIcon.icns from the game's icon (sips, iconutil) and the Info.plist keys the launcher reads (DMTitleID, DMRomfsMarker, DMLanguage).
-# Shaders come one of two ways, never both. --msl packs a compiled library and the app draws straight away. --shader-pkg packs the shader split's package (the translator's
-# input) and the tool tree that builds it (dm/gfx/tools, the profile, the translator, SPIRV-Cross; dm/host/front_mac.m sp_prepare): the app then compiles its own library into
-# ~/Library/Caches/nxnative/<title ID>/ on the first launch, so the .app needs no shader build at packing time and no repository checkout on the player's Mac.
-# The tree is assembled from this checkout's dm/ and checked against dm/gfx/nvn/dmsh_chain.h, so a chain the packed host was not built for cannot be packed by accident.
 # The large folders are APFS clones (cp -c) when the app is on the same APFS volume as the build, so they take no space; plain copies otherwise.
 # Signing: the inner host first, then the bundle (codesign --force --sign <identity>; '-' = ad-hoc), without the hardened runtime: the host maps the game's code executable, which the hardened
 # runtime refuses without entitlements, and so the app cannot be notarized.
-# Usage: pack_app.py <out.app> --host <dmhost> --patched <dir> --romfs <image or dir> (--msl <dir> | --shader-pkg <dir>) --tables <profile dir> --font <dir> --title-id <id> --name <name> [options]
+# Usage: pack_app.py <out.app> --host <dmhost> --patched <dir> --romfs <image or dir> --msl <dir> --tables <profile dir> --font <dir> --title-id <id> --name <name> [options]
 #   Reuses <out.app> while <out.app>.key matches; otherwise writes <out.app>.partial and swaps it in at the end. Prints "step: ..." and "app: <path>[, reused (inputs unchanged)]".
 import argparse, ctypes, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
@@ -34,14 +30,10 @@ ICON_SIZES = (16, 32, 128, 256, 512)
 def step(msg): print(f'step: {msg}', flush=True)
 
 
-def run(cmd, cwd=None):
-    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True, cwd=cwd)
+def run(cmd):
+    r = subprocess.run([str(c) for c in cmd], capture_output=True, text=True)
     if r.returncode: raise SystemExit(f'{Path(str(cmd[0])).name} failed ({r.returncode}): {(r.stderr or r.stdout).strip()[-1500:]}')
     return r.stdout
-
-
-def shader_keys(rows):   # the keys a shader_map.tsv body names: 16 hex digits in the 4th field (shader_split.py's sha256 prefix), which skips a column-name line such as dm_ctl_sha16
-    return {f[3].strip() for f in rows if len(f) > 3 and len(f[3].strip()) == 16 and all(c in '0123456789abcdef' for c in f[3].strip())}
 
 
 def first_file(d):
@@ -157,57 +149,6 @@ def digest(path):
     return h.hexdigest()
 
 
-PROBE = 'import sys; sys.path.insert(0, sys.argv[1]); import dmsh_chain as c; print(c.version()); print("\\n".join(c.FILES))'
-
-
-def player_python():   # the interpreter the app reads the tools with: the Command Line Tools' python3 (3.9 on this system's macOS), else the PATH's
-    p = '/usr/bin/python3' if Path('/usr/bin/python3').is_file() else shutil.which('python3')
-    if not p: raise SystemExit('[RED] no python3 to check the bundled shader tools with: install Xcode\'s Command Line Tools (xcode-select --install)')
-    return p
-
-
-def chain_of(dm):   # (the chain version, the files it hashes) as the tools themselves compute them: dmsh_chain.version() is a sha256 over those files' paths and bytes
-    out = run([player_python(), '-c', PROBE, Path(dm) / 'gfx/tools']).split()
-    if not out: raise SystemExit(f'[RED] the shader tools in {dm}/gfx/tools report no chain version')
-    return out[0], out[1:]
-
-
-def chain_header(dm):   # DMSH_CHAIN: the chain the packed host was built for (dm/gfx/nvn/dmsh_chain.h, written by dmsh_chain.py --header)
-    m = re.search(r'#define DMSH_CHAIN "([0-9a-f]+)"', (Path(dm) / 'gfx/nvn/dmsh_chain.h').read_text())
-    if not m: raise SystemExit(f'[RED] {dm}/gfx/nvn/dmsh_chain.h has no DMSH_CHAIN: run dm/gfx/tools/dmsh_chain.py --header')
-    return m.group(1)
-
-
-def shader_tree_files(dm, tables):
-    """What an app that builds its library on the first launch reads: every tool (dmsh_chain.version() hashes them, so another copy is another chain), the sources outside
-    tools/ that version hashes too, the chain header the build checks itself against, the profile (the tools read it; the tables beside the library come from it), the translator and SPIRV-Cross."""
-    files = {p for p in (Path(dm) / 'gfx/tools').rglob('*') if p.is_file() and '__pycache__' not in p.parts and p.suffix != '.pyc'}
-    files |= {(Path(dm) / 'gfx' / f).resolve() for f in chain_of(dm)[1]}
-    files.add((Path(dm) / 'gfx/nvn/dmsh_chain.h').resolve())   # dmsh_build.py refuses a stale header: dmsh_chain.version() must appear in it, and the app reads the chain from it
-    files.add((Path(dm) / 'games/game.py').resolve())
-    files |= {p.resolve() for p in Path(tables).rglob('*') if p.is_file()}
-    for p in files:
-        if not p.is_file(): raise SystemExit(f'[RED] the shader tool tree needs {p}, which is not there: the packer and dm/gfx/tools/dmsh_chain.py disagree about the chain')
-    return sorted(files)
-
-
-def copy_shader_tree(files, dm, tables, title_id, dst):   # the tree mirrors dm/ (dmsh_chain.py resolves its files by that layout), the profile under the title ID DM_GAME names
-    dm, tables = Path(dm).resolve(), Path(tables).resolve()
-    for s in files:
-        rel = Path('games') / title_id / s.relative_to(tables) if s.is_relative_to(tables) else s.relative_to(dm)
-        t = Path(dst) / 'dm' / rel
-        t.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(s, t)
-
-
-def verify_shader_tree(dst, want):   # the bundled tools must reproduce the chain the packed host was built for, and carry the two programs they run
-    got, n = chain_of(Path(dst) / 'dm')
-    if got != want: raise SystemExit(f'[RED] the bundled shader tree makes chain {got}, not {want}: this checkout\'s dm/gfx/tools and dm/gfx/nvn/dmsh_chain.h hold different chains')
-    for b in ('gfx/tools/dmsh_xlate_bin/dmsh_xlate', 'gfx/tools/spirv_cross_bin/spirv-cross'):
-        if not (Path(dst) / 'dm' / b).is_file(): raise SystemExit(f'[RED] the bundled shader tree has no {b}: this checkout does not have it built')
-    step(f'shader tools verified (chain {got}, {len(n)} hashed files)')
-
-
 def inventory(root):
     """Stat trees avoid reading multi-GB game data, and detect changes to executable modes in the app."""
     def walk_error(e): raise e
@@ -224,7 +165,7 @@ def inventory(root):
 
 def selected_inputs(a):
     """Resolve once: these same lists supply both the reuse key and the copies."""
-    for name in ('patched', 'romfs', 'msl', 'shader_pkg', 'tables', 'font', 'aoc', 'pso'):
+    for name in ('patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso'):
         p = getattr(a, name)
         if p and not (rfs.Path(p).is_dir() if name == 'romfs' else Path(p).is_dir()): raise SystemExit(f'no {name} directory at {p}')
     if a.marker and not (rfs.Path(a.romfs) / a.marker).exists(): raise SystemExit(f'no RomFS at {a.romfs} (missing {a.marker})')
@@ -233,46 +174,19 @@ def selected_inputs(a):
     for p in mods:
         if p.name.endswith('.patched.bin') and not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
             raise SystemExit(f'no rewriter fixups for {p}')
-    if bool(a.msl) == bool(a.shader_pkg):
-        raise SystemExit('give one of --msl (a compiled shader library) or --shader-pkg (the shader split\'s package, which the app compiles on its first launch): '
-                         'without either, every panel drawn with a shader stays black')
-    msls = sorted(p for pat in MSL_FILES for p in Path(a.msl).glob(pat) if p.is_file() and p.name != '_b_build.json') if a.msl else []
-    if a.msl and not any(p.suffix == '.metallib' for p in msls): raise SystemExit(f'no shader libraries at {a.msl}')
-    # A key with no library is a draw the host drops at run time, which the player sees as a black panel, so an incomplete
-    # library is a build error here and not a warning later: every key the profile's shader_map.tsv names needs its _b.metallib.
-    # A package works the other way round: the app builds the keys on the first launch, so the packer checks that the package holds
-    # the stage images the map's rows name, which are the package's whole input (dm/gfx/tools/shader_split.py made it).
-    shmap = Path(a.tables) / 'shader_map.tsv'
-    rows = [ln.split('\t') for ln in shmap.read_text(errors='replace').splitlines() if ln.strip() and not ln.startswith('#')] if shmap.is_file() else []
-    want = shader_keys(rows)
-    if a.msl and shmap.is_file():
-        have = {p.name[:-len('_b.metallib')] for p in msls if p.name.endswith('_b.metallib')}
-        missing = sorted(want - have)
-        if missing and a.allow_incomplete_shaders:
-            print(f'[RED] {len(missing)} of {len(want)} shader keys have no library: {", ".join(missing[:8])}', flush=True)
-        elif missing:
-            raise SystemExit(f'{len(missing)} of {len(want)} shader keys in {shmap} have no library in {a.msl}: '
-                             f'dm/gfx/tools/dmsh_build.py <shader package> {a.msl} builds them (first missing: {", ".join(missing[:8])})')
-        step(f'shader libraries complete ({len(want)} keys)')
-    if a.shader_pkg:
-        if not want: raise SystemExit(f'the shader package in {a.shader_pkg} cannot be checked without a shader_map.tsv that names its keys: {shmap} has none')
-        have = {p.name for p in Path(a.shader_pkg).iterdir() if p.is_file()}
-        images = sorted({f[0].strip() for f in rows if f and f[0].strip().endswith('.bin')})   # the map's 'package' row names no image
-        gone = [n for n in images if n not in have]
-        if gone: raise SystemExit(f'the shader package in {a.shader_pkg} lacks {", ".join(gone[:8])}, which {shmap} names: it is not this game version\'s split output (dm/gfx/tools/shader_split.py)')
-        step(f'shader package complete for {len(want)} keys ({len(images)} stage images); the app compiles the library on its first launch, into ~/Library/Caches/nxnative/<title ID>/b-<chain>')
+    msls = sorted(p for pat in MSL_FILES for p in Path(a.msl).glob(pat) if p.is_file() and p.name != '_b_build.json')
+    if not any(p.suffix == '.metallib' for p in msls): raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat)}) if a.pso else []
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
         raise SystemExit(f'no pipeline archive with its prebuilt.tsv in {a.pso}')
     tables = [Path(a.tables) / n for n in TABLES if (Path(a.tables) / n).is_file()]
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(Path(a.font).glob('*.ttf'))
-    tree = shader_tree_files(HERE.parent, a.tables) if a.shader_pkg else []   # the tools and the profile: what dmsh_chain.version() hashes, so the tree must match this checkout
-    files = [Path(a.host)] + mods + msls + pso + tables + fonts + tree + ([pairs] if pairs else [])
+    files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
     files += [Path(p) for p in (a.env_file, a.settings, a.icon) if p]
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
-    return mods, msls, pso, tables, pairs, fonts, files, tree
+    return mods, msls, pso, tables, pairs, fonts, files
 
 
 def replace_app(tmp, out):
@@ -296,9 +210,9 @@ def pack(a):
     except (OSError, ValueError): previous = None
     try:
         a = argparse.Namespace(**vars(a))
-        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'shader_pkg', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon'):
+        for name in ('out', 'host', 'patched', 'romfs', 'msl', 'tables', 'font', 'aoc', 'pso', 'pso_pairs', 'env_file', 'settings', 'icon'):
             if getattr(a, name): setattr(a, name, str(Path(getattr(a, name)).resolve()))
-        mods, msls, pso, tables, pairs, fonts, files, tree = selected_inputs(a)
+        mods, msls, pso, tables, pairs, fonts, files = selected_inputs(a)
         clang = Path(run(['xcrun', '--find', 'clang']).strip()).resolve()
         swiftc = Path(run(['xcrun', '--find', 'swiftc']).strip())   # not resolved: the driver is a link to swift-frontend, which acts by its name
         sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path']).strip()).resolve()
@@ -309,7 +223,7 @@ def pack(a):
         minos = min_os(a.host)
         sources = [Path(__file__).resolve(), HERE / 'launcher.c', HERE.parent / 'host/romfs_image.h', HERE.parent / 'tools/romfs.py'] + swift_sources()
         inputs = {'options': vars(a), 'files': [(str(p), p.stat().st_mode, digest(p), os.readlink(p) if p.is_symlink() else None) for p in files + sources],
-                  'trees': [(p, inventory(Path(p))) for p in (a.romfs, a.aoc, a.shader_pkg) if p],
+                  'trees': [(p, inventory(Path(p))) for p in (a.romfs, a.aoc) if p],
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
                             str(sdk), run(['xcrun', '--sdk', 'macosx', '--show-sdk-version']).strip(),
                             str(codesign), codesign.stat().st_mode, digest(codesign), minos]}
@@ -325,10 +239,9 @@ def pack(a):
     shutil.rmtree(tmp, ignore_errors=True)
     c = tmp / 'Contents'; mac, res = c / 'MacOS', c / 'Resources'; dm = res / 'dm'
     for d in (mac, dm / 'font'): d.mkdir(parents=True)
-    romfs, msl, aoc = Path(a.romfs), Path(a.msl) if a.msl else None, Path(a.aoc) if a.aoc else None
+    romfs, msl, aoc = Path(a.romfs), Path(a.msl), Path(a.aoc) if a.aoc else None
     # each source is probed on its own, as they may lie on different volumes; cp -c copies what it cannot clone, so a probe decides only the free-space check and the step line
-    pkg = Path(a.shader_pkg) if a.shader_pkg else None
-    trees, lists = {'romfs': romfs, 'aoc': aoc, 'pkg': pkg}, {'mods': mods, 'msl': msls, 'pso': pso, 'tree': tree}
+    trees, lists = {'romfs': romfs, 'aoc': aoc}, {'mods': mods, 'msl': msls, 'pso': pso}
     clone = {k: bool(d) and can_clone(d, res) for k, d in trees.items()} | {k: bool(ps) and can_clone(ps[0], res) for k, ps in lists.items()}
     need = sum(tree_bytes(d) for k, d in trees.items() if d and not clone[k]) + sum(p.stat().st_size for k, ps in lists.items() if not clone[k] for p in ps)
     if need:
@@ -343,16 +256,7 @@ def pack(a):
     if fonts: copy(fonts, dm / 'font', False)
     if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
     if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
-    msl_dst = None
-    if pkg:   # the app builds its own library on the first launch: the package it translates, and the tools that do it (dm/host/front_mac.m sp_prepare)
-        stage = sorted(p for p in pkg.iterdir() if p.is_file())
-        step(f'shader package ({len(stage)} files) and tools ({len(tree)} files)')
-        (dm / 'shader/pkg').mkdir(parents=True)
-        copy(stage, dm / 'shader/pkg', clone['pkg'])
-        copy_shader_tree(tree, HERE.parent, Path(a.tables), a.title_id.upper(), dm / 'shader/tree')
-        verify_shader_tree(dm / 'shader/tree', chain_header(HERE.parent))   # the tree root holds dm/ (dmsh_chain.py resolves its files from there)
-    else:
-        step('shader libraries'); msl_dst = res / 'msl' / (a.msl_name or msl.name); msl_dst.mkdir(parents=True); copy(msls, msl_dst, clone['msl'])
+    step('shader libraries'); msl_dst = res / 'msl' / (a.msl_name or msl.name); msl_dst.mkdir(parents=True); copy(msls, msl_dst, clone['msl'])
     if aoc: step('add-on content'); copy([aoc], res / 'aoc', clone['aoc'])
     if pso: step('pipeline archive'); (res / 'pso').mkdir(); copy(pso, res / 'pso', clone['pso'])
     step('game files'); copy([romfs], res / ('romfs.img' if romfs.is_file() else 'romfs'), clone['romfs'])
@@ -362,8 +266,7 @@ def pack(a):
     info['DMModuleFiles'] = [p.name for p in mods]
     commit = source_commit()
     if commit: info['DMCommit'] = commit
-    if msl_dst and msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries (a Vulkan or GL game's vk / gl has none)
-    if pkg: info['DMChain'] = chain_header(HERE.parent)   # the chain its first launch builds (the bundled tools reproduce this one, verify_shader_tree)
+    if msl_dst.name.startswith('b-'): info['DMChain'] = msl_dst.name[2:]   # the library chain the app carries (a Vulkan or GL game's vk / gl has none)
     (c / 'Info.plist').write_bytes(plistlib.dumps(info))
     (c / 'PkgInfo').write_text('APPL????')
     step(f'signing ({"ad-hoc" if a.sign == "-" else a.sign})'); sign(tmp, a.sign, codesign)
@@ -389,8 +292,7 @@ def parse(argv):
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
-    ap.add_argument('--msl', help='the Mac shader libraries: <shader>/cache/b-<chain>, or a Vulkan or GL game\'s <shader>/vk or gl')
-    ap.add_argument('--shader-pkg', help='instead of --msl: the shader split\'s package (dm/gfx/tools/shader_split.py output) and, from this checkout, the tools that translate it; the app compiles the library on its first launch')
+    ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, or a Vulkan or GL game\'s <shader>/vk or gl')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')
     ap.add_argument('--tables', required=True, help='the game profile folder (shader_map.tsv and the tables beside it)')
     ap.add_argument('--font', required=True, help='the folder of the shared-font stand-ins (nintendo_ext.ttf)')
@@ -402,7 +304,6 @@ def parse(argv):
     ap.add_argument('--title-id', required=True); ap.add_argument('--name', required=True)
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
     ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
-    ap.add_argument('--allow-incomplete-shaders', action='store_true', help='pack anyway when the shader map has keys without a library (the host then draws those panels empty; printed as a [RED] line)')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')
     return ap.parse_args(argv)
 

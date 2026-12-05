@@ -21,7 +21,6 @@ def pieces(n):   # the module's (x0, W, x1) as (file start, end)
     bin_ = os.path.abspath(f'{out}/{n}.patched.bin'); sz = os.path.getsize(bin_)
     a, end = r16(te), r16(sz)
     if po < 0:   # patch area before the base (patch_nso.py FAR): W ends at the end of data, the loader supplies zero pages for bss and the key page; in the file the patch area follows at FILE_IMAGE_LEN
-        assert 'PATCH_OFF_HI' not in hdr, f'{n}: two patch areas (a text longer than one area reaches) is not embedded yet'   # dm/tools/patch_nso.py TWO
         fl = int(hdr['FILE_IMAGE_LEN'], 16)
         assert fl % PG == 0 and a <= fl and ko % PG == 0 and ks == PG and ko >= fl
         return bin_, sz, ((0, a), (a, fl), (fl, end))

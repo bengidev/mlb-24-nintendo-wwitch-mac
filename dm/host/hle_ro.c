@@ -15,50 +15,10 @@ static pthread_mutex_t g_ro_mu = PTHREAD_MUTEX_INITIALIZER;   // the SDK holds g
 
 HLE_FORCE("_ZN2nn2ro10InitializeEv", "connect to the ldr:ro service; the host has none, symbol lookups search the loaded modules directly", Result, h_ro_Initialize, void) { LOG("init takeover: ro::Initialize (no-op)"); return 0; }
 
-// The two lookups rtld publishes before the modules' own init: nn::ro::detail::g_pLookupGlobalManualFunctionPointer and g_pLookupGlobalAutoFunctionPointer are pointers to the
-// slot holding each lookup, and rtld's slot is what it fills in at load. The SDK's ro code then installs its own implementation through them (SDK 19.3.11: the once-init at sdk+0x149f90
-// writes LookupGlobalManual through the manual one, reached from nninitInitializeSdkModule). The host replaces rtld, so each pointer gets a slot of the host's; without one they stay
-// null and that store faults at address 0 (NBA 2K26, the first SDK 19 title that runs the interceptor path).
-static void *g_lookup_slot[2];
-void hle_ro_publish_slots(void) {
-    static const char *const ptr[2] = { "_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE", "_ZN2nn2ro6detail34g_pLookupGlobalAutoFunctionPointerE" };
-    static const char *const what[2] = { "manual", "auto" };
-    for (int i = 0; i < 2; i++) {
-        void **p = guest_sym(ptr[i]);
-        if (!p || *p) continue;
-        *p = &g_lookup_slot[i];
-        LOG("ro::detail::g_pLookupGlobal%sFunctionPointer: slot published at %p (rtld's place)", what[i], *p);
-    }
-}
-
 HLE_FORCE("_ZN2nn2ro12LookupSymbolEPmPKc", "look up a definition by name in the loaded modules", Result, h_ro_LookupSymbol, uintptr_t *out, const char *name) {
     void *p = name ? guest_sym(name) : NULL;
     static int n; if (n++ < 40) LOG("ro::LookupSymbol %s → %p", name ? name : "(null)", p);
     if (!p) { static int red; if (!red++) LOG("[RED] ro::LookupSymbol cannot find %s (first case)", name ? name : "(null)"); return RO_FAIL; }
-    if (out) *out = (uintptr_t)p;
-    return 0;
-}
-
-// The definition a name has after the first one in load order: what nn::ro::LookupNextSymbol finds with rtld's module list starting past the caller's own module. main's diag interceptor
-// (__interceptor_nninitInitializeSdkModule, main+0x31d0e40) asks for the real nninitInitializeSdkModule this way and would otherwise reach itself; the SDK's own implementation of the
-// lookup (sdk+0x14b160, a branch into LookupSymbol) walks rtld's lists, which the host does not have, and faults on the first null head (NBA 2K26, sdk+0x14b008)
-static void *next_def(const char *name) {
-    void *first = name ? guest_sym(name) : NULL;
-    module_t *m0 = first ? module_of(first) : NULL;
-    int i = 0;
-    if (m0) for (; i < g_nmod; i++) if (&g_mod[i] == m0) { i++; break; }
-    for (; i < g_nmod; i++) {
-        if (!g_mod[i].loaded) continue;
-        void *p = module_sym(&g_mod[i], name);
-        if (p && p != first) return p;
-    }
-    return first;   // nothing further loaded defines it: the search wraps around, as the SDK's does
-}
-
-HLE_FORCE("_ZN2nn2ro16LookupNextSymbolEPmPKc", "the next definition of a name in load order", Result, h_ro_LookupNextSymbol, uintptr_t *out, const char *name) {
-    void *p = next_def(name);
-    static int n; if (n++ < 40) LOG("ro::LookupNextSymbol %s → %p", name ? name : "(null)", p);
-    if (!p) { static int red; if (!red++) LOG("[RED] ro::LookupNextSymbol cannot find %s (first case)", name ? name : "(null)"); return RO_FAIL; }
     if (out) *out = (uintptr_t)p;
     return 0;
 }

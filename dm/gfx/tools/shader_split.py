@@ -33,8 +33,6 @@
 #       NieR:Automata's DAT members instead prefix length-delimited NVN code and control sections with a binding table (pg_sized_shader)
 #   · HNSHV002 (Needle, Persona 5 Royal): NVN section descriptors in the shader containers embedded in main and the GSC files of its CPK archives, see needle_shaders
 #   · GFPAK (Game Freak, Pokémon Sword, Pokémon Legends: Arceus): BNSH entries of the archives under bin/archive (Sword's LZ4; Arceus's Oodle Kraken, decoded by the game's own decoder in the Mac host), see gfpak_members
-#   · RomFS chunk packs (NBA 2K26): each file of its RomFS image (0A, 0C, … 2O, read as a directory by dm/tools/romfs.py) is a run of the game's zip archives one after another (members stored, Deflate, or Oodle
-#       method 27 / 32 decoded by the game's own decoder in the Mac host), and each '.shader' member is one shader asset: 'e8 1c 9e c6', stage, control length, code length, then the control section and the code area, see rompack_jobs
 #   · .tfxo (Silicon Studio's YEBIS post effects, Pokémon Sword): control sections each followed by its code area, in a zlib stream in main, see tfxo_streams and tfxo_shaders
 #   · control sections loose in main, in no GLSLC output or BNSH file (Advance Wars 1+2: Re-Boot Camp's Bink 2 shaders): paired with their code areas by data records or adjacency, see raw_shaders
 #   · SNVN (Retro Studios, Donkey Kong Country: Tropical Freeze): zlib program records in the SNVN chunks of MaterialArchive.arc, of the MTRL resources in its .pak archives
@@ -634,122 +632,6 @@ def zip_shaders(path, rel, names, out):
             d = z.read(nm); n = len(out)
             scan_blob(d, f'/{rel}/{nm}', out)
             if len(out) == n and d[:4] != b'MSHD' and b'\x91\x68\x86\x19' in d: out += glslc_shaders(d, f'/{rel}/{nm}', need=False)
-
-ZIP_CD, ZIP_EOCD = b'PK\x01\x02', b'PK\x05\x06'
-ROM_PACK = b'CKPK'   # the job marker of rompack_jobs (a byte range of one of NBA 2K26's chunk packs); not a magic of any file
-PACK_ASSET = bytes.fromhex('e81c9ec6')   # the shader asset of NBA 2K26's chunk packs: {magic, u32, u32 control length, u32 code length, u32, u32}, then the control section and the code area
-def pack_members(d, e, start):
-    """The members of the zip archive whose end of central directory record is at e of the container at start: the 'PK\x01\x02' entries up to e, then each member's local header at the offset its
-    entry gives. → (base, [(name, method, stored length, length, data offset)]), base = where the first local header is, or None when the entries do not follow (a 'PK\x05\x06' inside compressed
-    data looks like an archive's end). The offsets in the entries are relative to a base the container does not keep: the game writes an archive's local headers and members back to back with
-    no gap (every archive of the retail image walks exactly to its central directory), so the base is the central directory's start minus the local headers and their members. That is 0 for an
-    archive at the container's start, 1,522,208 for /0A's first archive (the chunk starts with a table of its own, bf b3 00 aa) and 1,024 more than the data for some archives of /0C"""
-    if e + 22 > len(d): return None
-    cdsz = struct.unpack_from('<I', d, e + 12)[0]; cstart = e - cdsz
-    if cstart < start or cstart > e: return None
-    o, ents = cstart, []
-    while o + 46 <= e and d[o:o + 4] == ZIP_CD:
-        _, _, _, m, _, _, _, cs, us, nl, el, cl, _, _, _, lf = struct.unpack_from('<HHHHHHIIIHHHHHII', d, o + 4)
-        ents.append((d[o + 46:o + 46 + nl], m, cs, us, lf)); o += 46 + nl + el + cl
-    if o != e: return None
-    base, out = cstart - sum(30 + len(nm) + cs for nm, m, cs, us, lf in ents), []
-    if base < start: return None
-    for nm, m, cs, us, lf in ents:
-        p = base + lf
-        if p + 30 > cstart or d[p:p + 4] != ZIP: return None
-        nl, el = struct.unpack_from('<HH', d, p + 26)
-        if nl != len(nm) or d[p + 30:p + 30 + nl] != nm or p + 30 + nl + el + cs > cstart + cdsz: return None
-        out.append((nm, m, cs, us, p + 30 + nl + el))
-    return base, out
-
-PACK_STEP = 32 << 20
-def rompack_jobs(files, step=PACK_STEP):
-    """NBA 2K26 keeps its shaders in RomFS chunk packs. The RomFS image's 93 entries (dm/tools/romfs.py reads an image as a directory: RomFS.img/0A, …/2O) are chunks, and each chunk is a run
-    of the game's zip archives one after another: 90,970 archives and 714,829 members in the retail image, stored (method 0), Deflate (8) or Oodle (27 and 32). A file that is one archive
-    (zip_jobs, Portal's game.zip) is left alone: its last archive's base is its first byte. → ([(path, rel, (ROM_PACK, start, length, lo, hi))], the pack paths), each job about step bytes of
-    a chunk, so the archives are found in the pool instead of in one read of the 4.1 GB /0C"""
-    from romfs import mmap
-    jobs, taken = [], set()
-    for p, r in files:
-        size = os.stat(p).st_size
-        if size <= 6: continue
-        with open(p, 'rb') as f:
-            head = f.read(4)
-            f.seek(max(0, size - 0x10000 - 22)); tail = f.read()
-        e = tail.rfind(ZIP_EOCD)
-        if e < 0 and head != ZIP: continue   # neither an archive nor a file that starts with one
-        with open(p, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-            # the chunk's last archive need not reach its end: 29 chunks of the retail image carry data of their own after it (up to 46 MB, with no local header and no central
-            # directory in it), so step back a MB at a time until an end record that walks to its members turns up
-            m, hi = None, (size if e < 0 else size - len(tail) + e)
-            while hi > 0 and m is None:
-                lo = max(0, hi - (1 << 20))
-                c = d.rfind(ZIP_EOCD, lo, hi)
-                while c >= 0:
-                    u = pack_members(d, c, 0)
-                    if u is not None and u[1]: m = u; break
-                    c = d.rfind(ZIP_EOCD, lo, c) if c > lo else -1
-                hi = lo
-            # one archive at base 0 is zip_jobs' job: it reads whole GLSLC outputs by member name, which pack_shaders does not. A run of them starts with an earlier end record,
-            # unless the container has a table of its own in front of them (/0A)
-            run = m is not None and m[0] > 0 and (head != ZIP or d.rfind(ZIP_EOCD, 0, m[0]) >= 0)
-        if not run: continue
-        taken.add(p)
-        n = max(1, -(-size // step))
-        for i in range(n): jobs.append((p, r, (ROM_PACK, 0, size, size * i // n, size * (i + 1) // n)))
-    return jobs, taken
-
-def pack_pairs(d, label):
-    """A shader asset of NBA 2K26's chunk packs: 'e8 1c 9e c6', u32, u32 control length, u32 code length, two u32 (a shader the game's material system binds, 0 for most), then the control section
-    and the code area, back to back, so the member's length is exactly 0x18 + both. All 152,224 of the retail image hold one stage each (63,278 vertex, 88,895 pixel, 50 compute, 1
-    geometry), so they are paired as single-stage programs (separable_pairs) → [(where, stage, control section, code area)], or [] when the member is something else"""
-    if d[:4] != PACK_ASSET or len(d) < 0x18: return []
-    nctl, ncode = struct.unpack_from('<2I', d, 8)
-    if 0x18 + nctl + ncode != len(d): return []
-    ctl, code = d[0x18:0x18 + nctl], d[0x18 + nctl:]
-    st = glslc_stage(ctl, code)
-    if st is None: return []
-    why = check(label, st, ctl, code)
-    if why: red(f'{label} ({st}): {why}')
-    return [(f'{label}#GLSLC', st, ctl, code)]
-
-def pack_member(pay, method, n):
-    """One archive member's bytes: stored, Deflate, or Oodle through the game's own decoder. → None when it is a method nothing here knows"""
-    if method == 0: return bytes(pay)
-    if method == 8: return zlib.decompress(pay, -15)
-    if method in (27, 32): return pack_oodle(pay, n)
-    return None
-
-def rompack_shaders(path, rel, item, out):
-    """A byte range of a chunk (rompack_jobs): every archive whose end of central directory record it holds, and every member of those named for a shader ('<stage>.<16 hex>.shader': every
-    shader asset of NBA 2K26 is named so, and the header decides what it is). The members are stored, Deflate or Oodle (27 the compressors before Kraken, 8C 05; 32 Leviathan, 8C 0C), decoded by
-    the game's own decoder in the Mac host (pack_oodle). A member of another form is scanned like a loose file"""
-    from romfs import mmap
-    _, start, size, lo, hi = item
-    bad, skipped = 0, _PACK['skipped']
-    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
-        i, end = start + lo, min(start + hi, len(d))
-        while True:
-            i = d.find(ZIP_EOCD, i, end)
-            if i < 0: break
-            m = pack_members(d, i, start)
-            if m is not None:
-                for nm, method, cs, us, off in m[1]:
-                    if not nm.endswith(b'.shader') or off + cs > start + size: continue
-                    label = f'/{rel}/{nm.decode(errors="replace")}'
-                    try:
-                        b = pack_member(d[off:off + cs], method, us)
-                    except ValueError as x:   # zlib's: a member cut short at the range's end, or not the archive it says
-                        b = None
-                    if b is None: bad += 1; continue
-                    n = len(out)
-                    out.extend(pack_pairs(b, label))
-                    if len(out) == n:
-                        try: scan_blob(b, label, out)   # a shader of a form this reader does not know: scanned like a loose file
-                        except (Exception, SystemExit) as x: bad += 1
-            i += 4
-    if bad - (_PACK['skipped'] - skipped) > 0:   # the ones a host without fuzz safety off refuses are named by pack_oodle, not once per range
-        print(f'[RED] /{rel}: {bad} member(s) of the bytes {lo:#x} to {hi:#x} did not decode', flush=True)
 
 def pgdat_members(d, label):
     """A PlatinumGames DAT archive: 'DAT\\0', u32 file count, then the offsets of five tables: file offsets (u32 each), extensions (4 bytes each), names (u32 name length, then one name of that
@@ -1683,19 +1565,17 @@ def smash_arc_shaders(path, rel, ents, out):
             if len(out) == n and b'\x91\x68\x86\x19' in b: out.extend(glslc_shaders(b, label, need=False))
 
 _OODLE = None
-def oodle_start():
-    """The game's own decoder in the Mac host's tool mode (dm/host/hle_oodle.c, DM_OODLE_SERVE): one host per worker process, fed over a pipe. DM_OODLE_HOST = the host, DM_OODLE_MODULES = the
-    rewritten modules it loads (the NSP script sets both for a game whose files are Oodle- or LZ5-compressed, profile_guess.py shader_sources) → (the process, its stderr file)"""
-    import tempfile
-    host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
-    if not host or not mods: red('Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game\'s own decoder')
-    err = tempfile.TemporaryFile()
-    return subprocess.Popen([host, mods], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1')), err
-
 def oodle(comp, n):
-    """OodleLZ_Decompress (Trinity's packs are Oodle Mermaid, Pokémon Legends: Arceus's GFPAK entries Oodle Kraken, and Oodle is linked into main), or LZ5_decompress_safe (DRAGON QUEST XI S's legacy Unreal paks), through oodle_start()"""
+    """The game's own decoder: OodleLZ_Decompress (Trinity's packs are Oodle Mermaid, Pokémon Legends: Arceus's GFPAK entries Oodle Kraken, and Oodle is linked into main), or LZ5_decompress_safe (DRAGON QUEST XI S's legacy Unreal paks):
+    one Mac host per worker process in its tool mode (dm/host/hle_oodle.c, DM_OODLE_SERVE), fed over a pipe. DM_OODLE_HOST = the host, DM_OODLE_MODULES = the rewritten modules it loads
+    (the NSP script sets both for a game with Trinity packs, Oodle PKZ or GFPAK entries, or legacy Unreal paks, profile_guess.py shader_sources)"""
     global _OODLE
-    if _OODLE is None: _OODLE = oodle_start()
+    if _OODLE is None:
+        import tempfile
+        host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
+        if not host or not mods: red('Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game\'s own decoder')
+        err = tempfile.TemporaryFile()
+        _OODLE = (subprocess.Popen([host, mods], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1')), err)
     p, err = _OODLE
     try:
         p.stdin.write(struct.pack('<QQ', len(comp), n)); p.stdin.write(comp); p.stdin.flush()
@@ -1704,36 +1584,6 @@ def oodle(comp, n):
     if got != n:
         err.seek(0); red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + err.read().decode(errors='replace')[-3000:])
     return p.stdout.read(n)
-
-_PACK = {'host': None, 'err': None, 'nolegacy': False, 'skipped': 0}   # this process's decoder host for the chunk packs (pack_oodle), whether it refuses their Oodle streams of the compressors
-# before Kraken, and how many members were left out for that reason
-def pack_oodle(comp, n):
-    """One chunk-pack stream through the game's own decoder (oodle_start, the protocol of oodle()). The decoder aborts the whole host on a stream it refuses instead of answering short, so a host
-    that stopped is started again and the stream is tried once more. The Oodle streams of the compressors before Kraken (8C 05, every shader member of NBA 2K26's packs) are the ones a decoder asked
-    for fuzz safety refuses, and hle_oodle.c's dec_run asks for it: once one of them is refused the rest are not sent at all (a host that does not ask for fuzz safety decodes them all, and this line
-    stays away) → the bytes, or None when the stream did not decode"""
-    legacy = len(comp) > 1 and comp[0] & 0x0f == 12 and comp[1] & 0x7f not in (6, 10, 12)   # the compressor bytes hle_oodle.c reads the same way
-    if legacy and _PACK['nolegacy']: _PACK['skipped'] += 1; return None
-    for _ in range(2):
-        if _PACK['host'] is None: _PACK['host'], _PACK['err'] = oodle_start()
-        p = _PACK['host']
-        try:
-            p.stdin.write(struct.pack('<QQ', len(comp), n)); p.stdin.write(comp); p.stdin.flush()
-            got = struct.unpack('<Q', p.stdout.read(8))[0]
-            if got == n: return p.stdout.read(n)
-        except (BrokenPipeError, struct.error, OSError): pass
-        try: p.kill(); p.wait(10)
-        except OSError: pass
-        for s_ in (p.stdin, p.stdout):   # a dead host's pipes: closing them here keeps the flush at collection from printing a traceback
-            try: s_.close()
-            except OSError: pass
-        _PACK['host'] = None
-    if legacy and not _PACK['nolegacy']:
-        _PACK['nolegacy'], _PACK['skipped'] = True, _PACK['skipped'] + 1   # this one too: a range names only what failed for another reason
-        _PACK['err'].seek(0); tail = _PACK['err'].read().decode(errors='replace').strip().splitlines()[-2:]
-        print('[RED] the game\'s Oodle refused a stream of a compressor before Kraken (8C 05): Oodle decodes those only with fuzz safety off, which the host\'s tool mode (dm/host/hle_oodle.c, dec_run)\n'
-              '      asks for, so the shader members of that form are left out' + (f' ({" / ".join(tail)})' if tail else ''), flush=True)
-    return None
 
 def trinity_shaders(path, rel, packs, out):
     """A range of Trinity packs (trpfs_jobs). Pack table: 0 file hashes [u64], 1 files [{1 compression i8 (3 = Oodle; stored otherwise), 2 level u8, 3 length u64, 4 data [u8]}]; each file is scanned like a loose one"""
@@ -2390,9 +2240,6 @@ def scan_file_in(args):
     if len(args) > 2 and head[:8] == ONEPACK:   # a range of Trinity packs (trpfs_jobs)
         trinity_shaders(path, rel, args[2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
-    if len(args) > 2 and args[2][0] == ROM_PACK:   # a byte range of a RomFS chunk pack (rompack_jobs)
-        rompack_shaders(path, rel, args[2], found)
-        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] == ZIP and args[2][0] == ZIP:   # members of a zip archive (zip_jobs)
         zip_shaders(path, rel, args[2][1], found)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -2540,21 +2387,6 @@ def main():
         if not names and glsl_sources(img) and 'glslcCompile' in main_imports(img) and glslc_module(os.path.dirname(os.path.abspath(mainnso))):
             print(f'[RED] main holds GLSL sources and imports glslcCompile, but there are no captured GLSLC outputs in {cap}: the shaders the game compiles at run time will have no translation', flush=True)
         for nm in names: found += glslc_shaders(open(os.path.join(cap, nm), 'rb').read(), f'/glslc_capture/{nm}')
-        # NVN programs dumped on the Mac (DM_NVN_SHDUMP=<dir>): <key>.ctl (the 0x880-byte control section) and <key>.code, which is the same pair a GLSLC output holds, so the key and the stage
-        # come from them. A game that hands NVN programs its files hide in a container nothing reads yet has no other source (NBA 2K26: Oodle-compressed chunk packs); the dump holds exactly
-        # what the game draws, so it covers only what the run reached.
-        du = os.environ.get('DM_NVN_DUMP') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'shader_dump')
-        dnames = sorted(f for f in os.listdir(du) if f.endswith('.ctl')) if os.path.isdir(du) else []
-        for nm in dnames:
-            ctl = open(os.path.join(du, nm), 'rb').read()
-            cp = os.path.join(du, nm[:-4] + '.code')
-            code = open(cp, 'rb').read() if os.path.isfile(cp) else b''
-            st = glslc_stage(ctl, code)
-            why = check(nm, st, ctl, code) if st else 'no stage'
-            if why: red(f'shader dump {nm}: {why}'); continue
-            if skey(ctl, code) != nm[:-4]: red(f'shader dump {nm}: its control section and code area hash to another key, skipped'); continue
-            found.append((f'/shader_dump/{nm[:-4]}', st, ctl, code))
-        if dnames: print(f'shader dump {du}: {len(dnames)} program(s)', flush=True)
         # Unreal Engine shader code archives decoded on the Mac (uepak.py): <version dir>/ue_shaders, or DM_UE_SHADERS; needed when the RomFS has Unreal paks
         ued = os.environ.get('DM_UE_SHADERS') or os.path.join(os.path.dirname(os.path.abspath(romfs)), 'ue_shaders')
         names = sorted(f for f in os.listdir(ued) if f.endswith('.ushaderbytecode')) if os.path.isdir(ued) else []
@@ -2577,11 +2409,10 @@ def main():
     arc_jobs, arcs = smash_arc_jobs(files)   # Super Smash Bros. Ultimate's data.arc: its current files, in ranges
     pz_jobs, pkzs = pkz_jobs(files)   # Bayonetta 3's PKZ archives, Oodle Kraken decoded by the game's own decoder in the Mac host
     ck_jobs, cpks = cpk_jobs(files)   # Bayonetta 2's CRI CPK archives (CRILAYLA entries)
-    rp_jobs, rpacks = rompack_jobs(files)   # NBA 2K26's RomFS chunk packs: the game's zip archives one after another, its shaders Oodle-decoded by the game's own decoder in the Mac host
-    zp_jobs, zips = zip_jobs([(p, r) for p, r in files if p not in rpacks])   # Portal's game.zip (Deflate members)
+    zp_jobs, zips = zip_jobs(files)   # Portal's game.zip (Deflate members)
     ah_jobs, arhs = arh_jobs(files)   # Monolith's ARH1/ARD archives and embedded XBC1/HCPS programs
-    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + rp_jobs + zp_jobs + ah_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in rpacks and p not in zips and p not in arhs]
+    big += pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + zp_jobs + ah_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in zips and p not in arhs]
     with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, {}, zdicts)) as ex:
         n = len(big) + len(files)
         results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
