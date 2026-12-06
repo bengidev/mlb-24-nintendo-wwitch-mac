@@ -342,6 +342,12 @@ check_t_image_type: RUN_ENV = MTL_DEBUG_LAYER=1
 t_cube_alias: t_cube_alias.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_cube_alias.m $(MTL_T_SRC) $(FW)
 check_t_cube_alias: RUN_ENV = MTL_DEBUG_LAYER=1
+t_bc_img_alias: t_bc_img_alias.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_bc_img_alias.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_bc_img_alias
+check_t_bc_img_alias: t_bc_img_alias
+	DM_NVN_DISPATCH_OWN=0 MTL_DEBUG_LAYER=1 ./t_bc_img_alias
+	DM_NVN_DISPATCH_OWN=1 MTL_DEBUG_LAYER=1 ./t_bc_img_alias
 t_stencil_view: t_stencil_view.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_stencil_view.m $(MTL_T_SRC) $(FW)
 check_t_stencil_view: RUN_ENV = MTL_DEBUG_LAYER=1

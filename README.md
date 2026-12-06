@@ -15,13 +15,16 @@ This repository is [nxnative](https://github.com/seedds/nxnative) (MIT, commit `
 | Shaders & Prewarm | `1,869/1,869` shaders on chain `29c0be4722e0`; [`pso_manifest.tsv`](dm/games/0100E2E01C32E000/pso_manifest.tsv) ships `848` prewarm entries (`378` shaders, `430` render PSOs, `40` compute PSOs) |
 | Graphics | Full 3D stadiums, lighting, cutscenes (`.bik`/`.bk2`), uniforms/skin, and crowds verified across Globe Life Field (`ARI @ TEX`) and Citi Field (`ATL @ NYM`) |
 | Audio | CoreAudio at 48 kHz / 240 frames (`audio #0` 6-ch downmixed to stereo + `audio #1` `AudioRenderer` 2-ch, `0` underruns) |
-| Input | Keyboard or connected game controller (`pad_layout full`) |
+| Input | Keyboard or connected game controller (`pad_layout full`, Xbox face-button layout by default via `DM_PAD_LAYOUT=xbox`) |
 
 ## Key Porting Fixes
 
 - **Fixed-function alpha test (`shader_alpha_test on`):** Translates a `main0_a` fragment entry point reading `CommandBufferSetAlphaRef` (`buffer(30)`) in [`dm/gfx/tools/dmsh_build.py`](dm/gfx/tools/dmsh_build.py), [`dm/gfx/nvn/nvn_pso_skey.h`](dm/gfx/nvn/nvn_pso_skey.h), and [`dm/gfx/nvn/nvn_mtl.m`](dm/gfx/nvn/nvn_mtl.m).
 - **Stadium crowd pop-in fix:** Adapts single-slice 2D mip image views bound to compute `texture2d_array<float, access::write>` slots via `img_fit_type` / `img_binding` in [`dm/gfx/nvn/nvn_mtl.m`](dm/gfx/nvn/nvn_mtl.m) (covered by [`dm/gfx/tests/t_image_type.m`](dm/gfx/tests/t_image_type.m)).
 - **Player silhouette / IBL cubemap storage fix:** Canonicalizes `CUBEMAP` to `(2D_ARRAY, depth=6)` and `CUBEMAP_ARRAY` to `2D_ARRAY` in `alias_key_for` ([`dm/gfx/nvn/nvn_mtl.m`](dm/gfx/nvn/nvn_mtl.m), [`dm/gfx/nvn/nvn_capture.inc`](dm/gfx/nvn/nvn_capture.inc), covered by [`dm/gfx/tests/t_cube_alias.m`](dm/gfx/tests/t_cube_alias.m)) so compute-written `128x128x6` `RG11B10F` IBL cubemaps share backing Metal storage with sampled cubemaps.
+- **RTTS `CreatePlayer` preview box fix:** Syncs compute raw-block (`RG32UI`/`RGBA32UI`) writes into aliased `BC1`–`BC7` textures across dispatches and late-created BC aliases in [`dm/gfx/nvn/nvn_mtl.m`](dm/gfx/nvn/nvn_mtl.m) (covered by [`dm/gfx/tests/t_bc_img_alias.m`](dm/gfx/tests/t_bc_img_alias.m)).
+- **RTTS `CreatePlayer` black face/head skin fix:** Deswizzles unallocated initial-content textures directly from guest storage in `mtl_read_texels` ([`dm/gfx/nvn/nvn_mtl.m`](dm/gfx/nvn/nvn_mtl.m)) so off-submit-thread CPU readbacks cannot cache an all-zero host texture in `g_alias` (covered by [`dm/gfx/tests/t_readback.m`](dm/gfx/tests/t_readback.m)).
+- **Xbox controller remapping by default:** Remaps connected gamepads to Xbox button labels (`A↔B`, `X↔Y`) via [`dm/host/pad_layout.h`](dm/host/pad_layout.h) and [`dm/host/front_mac.m`](dm/host/front_mac.m), configurable via `DM_PAD_LAYOUT=xbox|nintendo` or custom `DM_PAD_MAP=...` (covered by [`dm/host/tests/t_pad_layout.c`](dm/host/tests/t_pad_layout.c)).
 - **Documentation & smoke route:** Full bring-up details in [`dm/games/0100E2E01C32E000/README.md`](dm/games/0100E2E01C32E000/README.md), regression smoke route in [`dm/games/0100E2E01C32E000/smoke.tsv`](dm/games/0100E2E01C32E000/smoke.tsv), and general findings in [`docs/reference/`](docs/reference/README.md).
 
 ## How to play
@@ -56,6 +59,8 @@ This repository ships a [`recomplauncher.json`](recomplauncher.json) manifest an
 ## Controls
 
 The Mac front end reads both keyboard and any connected controller.
+
+> Connected controllers default to **Xbox** face-button labels (`DM_PAD_LAYOUT=xbox`: Xbox `A/B/X/Y` act as Switch `A/B/X/Y`, swapping `A↔B` and `X↔Y`). Set `DM_PAD_LAYOUT=nintendo` to restore Switch positional labels, or override individual buttons with `DM_PAD_MAP` (see [`docs/env_switches.tsv`](docs/env_switches.tsv)).
 
 | Switch | Keyboard | | Switch | Keyboard |
 |---|---|---|---|---|

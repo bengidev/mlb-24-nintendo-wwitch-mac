@@ -61,6 +61,191 @@ static void sparse_reads(const NVNcopyRegion *region, const uint8_t expected[4])
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&sparse); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&physical); munmap(phys, len);
 }
 
+static int alias_cached(const tex_t *t) {
+    alias_key ak = alias_key_for(t);
+    pthread_mutex_lock(&g_smu);
+    int r = hm_get_id(&g_alias, &ak) != nil;
+    pthread_mutex_unlock(&g_smu);
+    return r;
+}
+
+static void init_storage_reads(void) {
+    // 1. CPU_UNCACHED | GPU_CACHED initial content (RGBA8 8x4 + BC7_SRGB 8x8), read off-thread before first GPU use:
+    //    ReadTexels must deswizzle guest memory without resolving an all-zero host texture into g_alias / g_by_serial,
+    //    and a subsequent submit-thread GPU resolve must upload the exact initial bytes via tex_init_fill.
+    const size_t psz = 524288;
+    void *umem = NULL, *cmem = NULL, *kmem = NULL;
+    if (posix_memalign(&umem, getpagesize(), psz) || posix_memalign(&cmem, getpagesize(), 262144) || posix_memalign(&kmem, getpagesize(), 262144)) abort();
+    memset(umem, 0, psz); memset(cmem, 0, 262144); memset(kmem, 0, 262144);
+
+    NVNmemoryPool upool_s, cpool_s, kpool_s;
+    pool_builder_t pb = {.mem = umem, .size = psz, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    EXPECT("init_storage: uncached pool init", 1, h_nvnMemoryPoolInitialize(&upool_s, (const NVNmemoryPoolBuilder *)&pb));
+    pb = (pool_builder_t){.mem = cmem, .size = 262144, .flags = 0};
+    EXPECT("init_storage: cmd pool init", 1, h_nvnMemoryPoolInitialize(&cpool_s, (const NVNmemoryPoolBuilder *)&pb));
+    pb = (pool_builder_t){.mem = kmem, .size = 262144, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    EXPECT("init_storage: cached pool init", 1, h_nvnMemoryPoolInitialize(&kpool_s, (const NVNmemoryPoolBuilder *)&pb));
+
+    NVNtextureBuilder tb;
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetWidth(&tb, 8);
+    h_nvnTextureBuilderSetHeight(&tb, 4);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetStorage(&tb, &upool_s, 0x10000);
+    NVNtexture ur8, ur8_alias;
+    EXPECT("init_storage: uncached RGBA8 init", 1, h_nvnTextureInitialize(&ur8, &tb));
+    EXPECT("init_storage: uncached RGBA8 alias init", 1, h_nvnTextureInitialize(&ur8_alias, &tb));
+
+    uint8_t lin_rgba[128];
+    for (int i = 0; i < 32; i++) {
+        lin_rgba[i * 4 + 0] = (uint8_t)(0x20 + i * 3);
+        lin_rgba[i * 4 + 1] = (uint8_t)(0x40 + i * 2);
+        lin_rgba[i * 4 + 2] = (uint8_t)(0x80 + i);
+        lin_rgba[i * 4 + 3] = 0xff;
+    }
+    EXPECT("init_storage: swizzle RGBA8 succeeds", 0, nvn_swizzle(&TX(&ur8)->d, 0, 0, lin_rgba, 32, (uint8_t *)umem + 0x10000));
+
+    NVNcopyRegion r8 = {0, 0, 0, 8, 4, 1};
+    uint8_t cpu_rgba[128]; memset(cpu_rgba, 0xEE, sizeof cpu_rgba);
+    read_job j8 = {&ur8, &r8, cpu_rgba};
+    pthread_t th; pthread_create(&th, NULL, read_on_thread, &j8); pthread_join(th, NULL);
+    EXPECT("init_storage: off-thread ReadTexels uncached RGBA8 matches", 0, memcmp(cpu_rgba, lin_rgba, sizeof lin_rgba) != 0);
+    EXPECT("init_storage: off-thread ReadTexels RGBA8 leaves serial uncached", 1, tex_get(TX(&ur8)->serial) == nil);
+    EXPECT("init_storage: off-thread ReadTexels RGBA8 leaves g_alias uncached", 0, alias_cached(TX(&ur8)));
+
+    // BC7_SRGB (0x4e, 8x8 = 2x2 blocks = 64 bytes)
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetWidth(&tb, 8);
+    h_nvnTextureBuilderSetHeight(&tb, 8);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_BPTC_UNORM_SRGB);
+    h_nvnTextureBuilderSetStorage(&tb, &upool_s, 0x20000);
+    NVNtexture ubc7, ubc7_alias;
+    EXPECT("init_storage: uncached BC7_SRGB init", 1, h_nvnTextureInitialize(&ubc7, &tb));
+    EXPECT("init_storage: uncached BC7_SRGB alias init", 1, h_nvnTextureInitialize(&ubc7_alias, &tb));
+
+    uint8_t lin_bc7[64];
+    for (int i = 0; i < 64; i++) lin_bc7[i] = (uint8_t)(0xA1 ^ (i * 7));
+    EXPECT("init_storage: swizzle BC7_SRGB succeeds", 0, nvn_swizzle(&TX(&ubc7)->d, 0, 0, lin_bc7, 32, (uint8_t *)umem + 0x20000));
+
+    NVNcopyRegion rbc7 = {0, 0, 0, 8, 8, 1};
+    uint8_t cpu_bc7[64]; memset(cpu_bc7, 0xEE, sizeof cpu_bc7);
+    read_job jbc7 = {&ubc7, &rbc7, cpu_bc7};
+    pthread_create(&th, NULL, read_on_thread, &jbc7); pthread_join(th, NULL);
+    EXPECT("init_storage: off-thread ReadTexels uncached BC7_SRGB matches", 0, memcmp(cpu_bc7, lin_bc7, sizeof lin_bc7) != 0);
+    EXPECT("init_storage: off-thread ReadTexels BC7_SRGB leaves serial uncached", 1, tex_get(TX(&ubc7)->serial) == nil);
+    EXPECT("init_storage: off-thread ReadTexels BC7_SRGB leaves g_alias uncached", 0, alias_cached(TX(&ubc7)));
+
+    // 2. CPU_CACHED | GPU_CACHED + nvnMemoryPoolFlushMappedRange before first GPU use
+    h_nvnTextureBuilderSetStorage(&tb, &kpool_s, 0x10000);
+    NVNtexture fbc7, fbc7_alias;
+    EXPECT("init_storage: cached BC7_SRGB init", 1, h_nvnTextureInitialize(&fbc7, &tb));
+    EXPECT("init_storage: cached BC7_SRGB alias init", 1, h_nvnTextureInitialize(&fbc7_alias, &tb));
+    uint8_t lin_fbc7[64];
+    for (int i = 0; i < 64; i++) lin_fbc7[i] = (uint8_t)(0x5B + i * 3);
+    EXPECT("init_storage: swizzle cached BC7_SRGB succeeds", 0, nvn_swizzle(&TX(&fbc7)->d, 0, 0, lin_fbc7, 32, (uint8_t *)kmem + 0x10000));
+    h_nvnMemoryPoolFlushMappedRange(&kpool_s, 0x10000, TX(&fbc7)->L.size);
+
+    memset(cpu_bc7, 0xEE, sizeof cpu_bc7);
+    read_job jfbc7 = {&fbc7, &rbc7, cpu_bc7};
+    pthread_create(&th, NULL, read_on_thread, &jfbc7); pthread_join(th, NULL);
+    EXPECT("init_storage: off-thread ReadTexels flushed BC7_SRGB matches", 0, memcmp(cpu_bc7, lin_fbc7, sizeof lin_fbc7) != 0);
+    EXPECT("init_storage: off-thread ReadTexels flushed leaves serial uncached", 1, tex_get(TX(&fbc7)->serial) == nil);
+    EXPECT("init_storage: off-thread ReadTexels flushed leaves g_alias uncached", 0, alias_cached(TX(&fbc7)));
+
+    // Resolve aliases on submit thread via GPU CopyTextureToBuffer -> proves tex_init_fill succeeded after off-thread reads
+    uint8_t *out_r8 = (uint8_t *)cmem + 0x20000; memset(out_r8, 0xEE, 256);
+    uint8_t *out_ubc7 = (uint8_t *)cmem + 0x21000; memset(out_ubc7, 0xEE, 256);
+    uint8_t *out_fbc7 = (uint8_t *)cmem + 0x22000; memset(out_fbc7, 0xEE, 256);
+
+    NVNcommandBuffer cmd; EXPECT("init_storage: cmd init", 1, h_nvnCommandBufferInitialize(&cmd, NULL));
+    h_nvnCommandBufferAddCommandMemory(&cmd, &cpool_s, 0, 65536);
+    h_nvnCommandBufferBeginRecording(&cmd);
+    h_nvnCommandBufferSetCopyRowStride(&cmd, 64);
+    h_nvnCommandBufferCopyTextureToBuffer(&cmd, &ur8_alias, NULL, &r8, (NVNbufferAddress)out_r8, 0);
+    h_nvnCommandBufferSetCopyRowStride(&cmd, 0);
+    h_nvnCommandBufferCopyTextureToBuffer(&cmd, &ubc7_alias, NULL, &rbc7, (NVNbufferAddress)out_ubc7, 0);
+    h_nvnCommandBufferCopyTextureToBuffer(&cmd, &fbc7_alias, NULL, &rbc7, (NVNbufferAddress)out_fbc7, 0);
+
+    // 3. GPU-written CPU_UNCACHED texture: guest holds pattern A, GPU clears to color B, off-thread + on-thread ReadTexels return B
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetWidth(&tb, 8);
+    h_nvnTextureBuilderSetHeight(&tb, 4);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetStorage(&tb, &upool_s, 0x30000);
+    NVNtexture ugpu;
+    EXPECT("init_storage: uncached gpu-written init", 1, h_nvnTextureInitialize(&ugpu, &tb));
+    uint8_t pat_a[128];
+    for (int i = 0; i < 32; i++) { pat_a[i * 4 + 0] = 0x11; pat_a[i * 4 + 1] = 0x22; pat_a[i * 4 + 2] = 0x33; pat_a[i * 4 + 3] = 0xff; }
+    EXPECT("init_storage: swizzle pat A succeeds", 0, nvn_swizzle(&TX(&ugpu)->d, 0, 0, pat_a, 32, (uint8_t *)umem + 0x30000));
+    const NVNtexture *targets[] = {&ugpu}; const NVNtextureView *views[] = {NULL};
+    h_nvnCommandBufferSetRenderTargets(&cmd, 1, targets, views, NULL, NULL);
+    float col_b[] = {0.2f, 0.4f, 0.6f, 1.f};
+    h_nvnCommandBufferClearColor(&cmd, 0, col_b, 15);
+
+    NVNsync sync; h_nvnSyncInitialize(&sync, NULL);
+    h_nvnCommandBufferFenceSync(&cmd, &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    NVNcommandHandle h = h_nvnCommandBufferEndRecording(&cmd);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin(); mtl_exec((const uint8_t *)h); mtl_sub_commit();
+    int wait = h_nvnSyncWait(&sync, 5000000000ull); EXPECT("init_storage: fence wait", 1, wait == 0 || wait == 1);
+    EXPECT("init_storage: GPU success", 0, mtl_last_commit_error());
+
+    int bad_gpu = 0;
+    for (int y = 0; y < 4; y++) bad_gpu += memcmp(out_r8 + y * 64, lin_rgba + y * 32, 32) != 0;
+    EXPECT("init_storage: submit-thread GPU uncached RGBA8 matches initial bytes", 0, bad_gpu);
+    EXPECT("init_storage: submit-thread GPU uncached BC7_SRGB matches initial bytes", 0, memcmp(out_ubc7, lin_bc7, sizeof lin_bc7) != 0);
+    EXPECT("init_storage: submit-thread GPU flushed BC7_SRGB matches initial bytes", 0, memcmp(out_fbc7, lin_fbc7, sizeof lin_fbc7) != 0);
+
+    static const uint8_t expected_b[] = {51, 102, 153, 255};
+    memset(cpu_rgba, 0xEE, sizeof cpu_rgba);
+    read_job jgpu = {&ugpu, &r8, cpu_rgba};
+    pthread_create(&th, NULL, read_on_thread, &jgpu); pthread_join(th, NULL);
+    bad_gpu = 0; for (int i = 0; i < 32; i++) bad_gpu += memcmp(cpu_rgba + i * 4, expected_b, 4) != 0;
+    EXPECT("init_storage: GPU-written uncached off-thread ReadTexels returns clear color B", 0, bad_gpu);
+    memset(cpu_rgba, 0xEE, sizeof cpu_rgba);
+    h_nvnTextureReadTexels(&ugpu, NULL, &r8, cpu_rgba);
+    bad_gpu = 0; for (int i = 0; i < 32; i++) bad_gpu += memcmp(cpu_rgba + i * 4, expected_b, 4) != 0;
+    EXPECT("init_storage: GPU-written uncached submit-thread ReadTexels returns clear color B", 0, bad_gpu);
+
+    // 4. Compute-written BC alias: when a raw-block partner is in g_alias + g_bc_raw_written,
+    //    tex_read_init_storage must return 0 for the matching BC texture even with non-zero CPU_UNCACHED storage.
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetFlags(&tb, 0);
+    h_nvnTextureBuilderSetWidth(&tb, 2);
+    h_nvnTextureBuilderSetHeight(&tb, 2);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA32UI);
+    h_nvnTextureBuilderSetStorage(&tb, &upool_s, 0x40000);
+    NVNtexture raw_blk, bc_aliased;
+    EXPECT("init_storage: raw-block alias partner init", 1, h_nvnTextureInitialize(&raw_blk, &tb));
+    h_nvnTextureBuilderSetWidth(&tb, 8);
+    h_nvnTextureBuilderSetHeight(&tb, 8);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_BPTC_UNORM_SRGB);
+    EXPECT("init_storage: BC alias target init", 1, h_nvnTextureInitialize(&bc_aliased, &tb));
+    EXPECT("init_storage: swizzle BC alias storage succeeds", 0, nvn_swizzle(&TX(&bc_aliased)->d, 0, 0, lin_bc7, 32, (uint8_t *)umem + 0x40000));
+    EXPECT("init_storage: BC alias reads init storage before compute write", 1, tex_read_init_storage(TX(&bc_aliased), 0));
+
+    mtl_sub_begin();
+    id<MTLTexture> rmt = tex_mtl(TX(&raw_blk));
+    EXPECT("init_storage: raw-block Metal texture resolves", 1, rmt != nil);
+    EXPECT("init_storage: raw-block resolve submission completes", 1, mtl_wait(mtl_sub_commit(), 5000000000ull));
+    EXPECT("init_storage: raw-block resolve GPU success", 0, mtl_last_commit_error());
+    alias_key rk = alias_key_for(TX(&raw_blk));
+    pthread_mutex_lock(&g_smu);
+    nvn_hm_put(&g_bc_raw_written, &rk, (void *)(uintptr_t)g_sub_serial);
+    pthread_mutex_unlock(&g_smu);
+    EXPECT("init_storage: BC alias skips init storage after raw-block write", 0, tex_read_init_storage(TX(&bc_aliased), 0));
+
+    h_nvnTextureFinalize(&bc_aliased); h_nvnTextureFinalize(&raw_blk);
+    h_nvnTextureFinalize(&ugpu);
+    h_nvnTextureFinalize(&fbc7_alias); h_nvnTextureFinalize(&fbc7);
+    h_nvnTextureFinalize(&ubc7_alias); h_nvnTextureFinalize(&ubc7);
+    h_nvnTextureFinalize(&ur8_alias); h_nvnTextureFinalize(&ur8);
+    h_nvnMemoryPoolFinalize(&kpool_s); h_nvnMemoryPoolFinalize(&cpool_s); h_nvnMemoryPoolFinalize(&upool_s);
+    free(kmem); free(cmem); free(umem);
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     void *mem = NULL; if (posix_memalign(&mem, getpagesize(), 524288)) abort(); memset(mem, 0, 524288);
@@ -141,5 +326,6 @@ int main(void) { @autoreleasepool {
     h_nvnTextureFinalize(&pk6); h_nvnTextureFinalize(&pk5); h_nvnTextureFinalize(&pk3); h_nvnTextureFinalize(&pk7); h_nvnTextureFinalize(&pk4); h_nvnTextureFinalize(&pk2);
     h_nvnTextureFinalize(&pk); h_nvnTextureFinalize(&tex); nvn_dirty_remove_range(mem); mtl_pool_del(mem); free(mem);
     sparse_reads(&region, expected);
+    init_storage_reads();
     printf("READBACK cases=%d failed=%d\n", cases, failed); return failed != 0;
 } }
