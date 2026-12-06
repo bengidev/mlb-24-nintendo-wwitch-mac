@@ -206,6 +206,7 @@ static _Atomic unsigned g_image_heap_n;
 static inline MTL4VisibilityOptions resource_vis(void) { return MTL4VisibilityOptionDevice | (g_image_heap_n ? MTL4VisibilityOptionResourceAlias : 0); }
 // Residency churn by call site (the power line every 300 frames, mtl_res_stats): each commit with changes is a kernel call whose cost grows with what was added or removed
 enum { RS_SITES = 16 }; static struct { int line; uint64_t n, bytes; } g_rs_site[RS_SITES]; static uint64_t g_rs_rm, g_rs_commits, g_rs_commit_ns;
+static uint64_t res_bytes(id<MTLAllocation> o) { return [(id)o conformsToProtocol:@protocol(MTLTexture)] && ((id<MTLTexture>)o).buffer ? 0 : o.allocatedSize; }
 #define res_add(r) res_add_at((r), __LINE__)
 // Both run on guest threads too (pool_res from mtl_addr, uploads), whose implicit autorelease pools never drain; containsObject: / removeObject: on a weak NSHashTable leave the object
 // autoreleased in the calling thread's pool (measured in a standalone test: the object outlived its last strong reference until the thread ended), so each has a pool of its own
@@ -216,7 +217,7 @@ static void res_add_at(id<MTLAllocation> allocation, int line) { @autoreleasepoo
     pthread_mutex_lock(&g_res_mu);
     if (!g_res_objects) g_res_objects = [NSHashTable weakObjectsHashTable];
     if ([g_res_objects containsObject:r]) { pthread_mutex_unlock(&g_res_mu); return; }   // already resident (a shared texture resolved again): marking the set dirty would cost a commit that changes nothing
-    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += r.allocatedSize; }
+    { int k = 0; while (k < RS_SITES - 1 && g_rs_site[k].line && g_rs_site[k].line != line) k++; g_rs_site[k].line = line; g_rs_site[k].n++; g_rs_site[k].bytes += res_bytes(r); }
     [g_res addAllocation:(id<MTLAllocation>)r];
     [g_res_objects addObject:r];
     g_res_dirty = 1;
@@ -549,8 +550,11 @@ void mtl_pool_add(const void *mem, uint64_t size) {
     pthread_mutex_unlock(&g_mu);
 }
 
+static void tb2_drop_buf(const void *buf);
+static void tbuf_drop_buf(const void *buf);
 void mtl_pool_del(const void *mem) {
     g_reg_gen++;
+    id<MTLBuffer> gone = nil;
     pthread_mutex_lock(&g_mu);
     // The no-copy buffer goes through deferred release (out of the residency set and unreferenced after submitted commands complete). It used to be removed only from g_keep while the residency set still held a strong reference: after the pool was freed the buffer stayed alive wrapping that guest memory,
     // and a new pool at the same address wrapped it again. Engage's title demo cycles scenes; GPU allocated grew to 5.4 GB and resident memory to 3.6 GB in 850 s.
@@ -558,11 +562,16 @@ void mtl_pool_del(const void *mem) {
     // autoreleased there, so every finalized pool buffer stayed alive for good (Ghost Trick: Phantom Detective, 125 buffers and 6.6 GB of GPU allocations 300 frames into the boot, 0 with the pool)
     @autoreleasepool {
     for (int i = 0; i < g_npool; i++)
-        if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf; [g_keep removeObject:b]; defer_obj_release(b); if (g_pools[i].res) g_pool_res_n--;
+        if (g_pools[i].key == mem) { id<MTLBuffer> b = g_pools[i].buf; gone = b; [g_keep removeObject:b]; defer_obj_release(b); if (g_pools[i].res) g_pool_res_n--;
             if (!g_dead_pools) g_dead_pools = [NSHashTable weakObjectsHashTable];
             [g_dead_pools addObject:b]; g_pools[i] = g_pools[--g_npool]; g_pidx_ok = 0; g_plast = -1; atomic_fetch_add(&g_pool_gen, 1); break; }
     }
     pthread_mutex_unlock(&g_mu);
+    if (gone) {
+        const void *bp = (__bridge const void *)gone;
+        tbuf_drop_buf(bp);
+        tb2_drop_buf(bp);
+    }
 }
 
 // Address → pool: the last hit first, then a binary search over indices sorted by start address, and a full linear scan only when that fails (pools overlapping).
@@ -1705,6 +1714,55 @@ static void obj_ref_dec_drop(id o) {   // caller holds g_smu; retire residency o
         defer_obj_release(o);
     }
 }
+// Bounded LRU cache for zero-copy TARGET_BUFFER views over pool MTLBuffers: games routinely construct
+// transient NVNtexture buffer descriptors and free them without calling nvnTextureFinalize (a no-op in libnvn).
+// Buffer textures hold no private GPU state (their bytes live in the backing MTLBuffer), so caching them by
+// (buf, off, width, pf) with bounded LRU eviction keeps g_res, g_by_serial, and g_tex_live strictly bounded
+// for both repeated and sliding ring-buffer offsets. Under g_smu.
+enum { TBUF_CACHE_MAX = 4096 };
+typedef struct { void *buf; uint64_t off; uint32_t width, pf; } tbuf_key;
+typedef struct { tbuf_key k; const void *pool; void *tex; int prev, next; } tbuf_ent;
+static nvn_hmap g_tbuf_map = {.klen = sizeof(tbuf_key)};   // tbuf_key -> (void *)(uintptr_t)(idx + 1)
+static tbuf_ent g_tbuf_ent[TBUF_CACHE_MAX];
+static int g_tbuf_head = -1, g_tbuf_tail = -1, g_tbuf_free = -1, g_tbuf_used = 0;
+static uint64_t g_tbuf_hits, g_tbuf_made, g_tbuf_evicts;
+static void tbuf_lru_unlink(int idx) {   // caller holds g_smu
+    int p = g_tbuf_ent[idx].prev, n = g_tbuf_ent[idx].next;
+    if (p >= 0) g_tbuf_ent[p].next = n; else g_tbuf_head = n;
+    if (n >= 0) g_tbuf_ent[n].prev = p; else g_tbuf_tail = p;
+    g_tbuf_ent[idx].prev = g_tbuf_ent[idx].next = -1;
+}
+static void tbuf_lru_push_head(int idx) {   // caller holds g_smu
+    g_tbuf_ent[idx].prev = -1;
+    g_tbuf_ent[idx].next = g_tbuf_head;
+    if (g_tbuf_head >= 0) g_tbuf_ent[g_tbuf_head].prev = idx; else g_tbuf_tail = idx;
+    g_tbuf_head = idx;
+}
+static void tbuf_slot_drop_locked(int idx) {   // caller holds g_smu
+    nvn_hm_del(&g_tbuf_map, &g_tbuf_ent[idx].k);
+    tbuf_lru_unlink(idx);
+    id o = CFBridgingRelease(g_tbuf_ent[idx].tex);
+    g_tbuf_ent[idx].tex = NULL; g_tbuf_ent[idx].pool = NULL;
+    g_tbuf_ent[idx].next = g_tbuf_free; g_tbuf_free = idx;
+    defer_obj_release(o);
+    g_ser_gen++;
+}
+static void tbuf_drop_pool_locked(const void *pool) {   // caller holds g_smu
+    for (int i = g_tbuf_head; i >= 0; ) {
+        int nx = g_tbuf_ent[i].next;
+        if (g_tbuf_ent[i].pool == pool) tbuf_slot_drop_locked(i);
+        i = nx;
+    }
+}
+static void tbuf_drop_buf(const void *buf) {
+    pthread_mutex_lock(&g_smu);
+    for (int i = g_tbuf_head; i >= 0; ) {
+        int nx = g_tbuf_ent[i].next;
+        if (g_tbuf_ent[i].k.buf == buf) tbuf_slot_drop_locked(i);
+        i = nx;
+    }
+    pthread_mutex_unlock(&g_smu);
+}
 // On memory pool Finalize, evict the textures built on that pool from the sharing table (collect the keys first, then delete: deletion shifts entries back). The sharing table used not to evict: Mario's pools stay for good, so entries are bounded;
 // Engage frees pools on scene changes and rebuilds on new ones, so the old pools' render targets and other private textures stayed in the table forever (about 0.8 GB more GPU memory over 850 s of the title demo), and linear textures built directly on a pool also kept the whole pool buffer alive.
 // Also, when a pool object's address is reused, old entries would hand a texture on the old storage to the new pool's texture at the same offset and description. Evicted textures go through deferred release; if the serial table still holds one, that is just one more reference
@@ -1713,6 +1771,7 @@ static void cpu_tex_drop_pool(const void *pool);
 void mtl_alias_drop_pool(const void *pool) {
     if (!pool) return;
     pthread_mutex_lock(&g_smu);
+    tbuf_drop_pool_locked(pool);
     image_desc_drop_pool(pool);
     bc_raw_written_drop_pool(pool);
     uint32_t n = 0; alias_key *ks = NULL;
@@ -1804,7 +1863,7 @@ enum { NGHOST = 512 };
 static nvn_hmap g_tex_live = {.klen = 8};   // serial → (void *)1, under g_smu
 static nvn_hmap g_ghost = {.klen = 8}; static uint64_t g_ghost_ring[NGHOST]; static unsigned g_ghost_next; static uint64_t g_ghost_puts;
 void mtl_tex_init(const tex_t *t) {
-    if (!t->serial) return;
+    if (!t->serial || t->d.target == NVN_TEXTURE_TARGET_BUFFER) return;
     tex_t *desc = image_shape(t) ? malloc(sizeof *desc) : NULL; if (desc) *desc = *t;
     pthread_mutex_lock(&g_smu);
     nvn_hm_put(&g_tex_live, &t->serial, (void *)1);
@@ -1884,6 +1943,11 @@ static inline int pf_r32i(MTLPixelFormat pf) { return pf == MTLPixelFormatR32Uin
 static MTLTextureUsage img_usage(const tex_t *t, MTLPixelFormat pf) {
     if (!(t->d.flags & NVN_TEXTURE_FLAGS_IMAGE)) return 0;
     return MTLTextureUsageShaderWrite | (pf_r32i(pf) ? MTLTextureUsageShaderAtomic : 0);
+}
+static MTLTextureUsage tbuf_usage(MTLPixelFormat pf) {
+    MTLTextureUsage u = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    if (pf != MTLPixelFormatBGRA8Unorm) u |= MTLTextureUsageShaderWrite | (pf_r32i(pf) ? MTLTextureUsageShaderAtomic : 0);
+    return u;
 }
 // Metal leaves MTLTextureUsageShaderAtomic out of a texture's usage property (0x3 for a texture made with 0x23), so it cannot be read back: every shader-writable R32Uint / R32Sint
 // texture the host makes has it (img_usage, tex_upgrade, dummy_img_atomic), and that is what this tests
@@ -2755,6 +2819,69 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
                      t->d.width, t->d.height, t->d.depth, t->d.levels, t->d.stride, t->d.pkg_block_h, (unsigned long long)t->L.size, (unsigned long long)nz); }
         }
     }
+    if (t->d.target == NVN_TEXTURE_TARGET_BUFFER) {   // Buffer texture (TARGET_BUFFER): zero-copy view directly on the memory pool buffer, shared & bounded by (buf, off, width, pf) LRU
+        uint32_t pf = 0; uint8_t swz[4]; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
+        void *mb; uint64_t mo;
+        if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf || !bpb) { RED_ONCE(36, "buffer texture format %#x not mapped", t->d.format); return nil; }
+        if (!t->mem || !mtl_addr((uint64_t)t->mem, (uint64_t)t->d.width * bpb, &mb, &mo)) { RED_ONCE(37, "buffer texture storage is not in a memory pool"); return nil; }
+        id<MTLBuffer> b = (__bridge id<MTLBuffer>)mb;
+        NSUInteger al = [g_dev minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)pf];
+        // Metal requires 16-byte alignment for texture buffer views (minimumTextureBufferAlignmentForPixelFormat), and an Apple GPU addresses such a view from the 16-byte boundary below its
+        // offset (measured on an M4 Pro: R32Float views at offsets 4, 8 and 12 read elements 0, 0 and 0 instead of 1, 2 and 3, shared and private buffers, bound directly or in an argument
+        // buffer). Unreal puts buffer textures at 4-, 8- and 12-byte offsets in its pools (Octopath Traveler 0: offset 0x168; FINAL FANTASY RESONANCE's particle data), so the view is created
+        // there and shaders read it through an aligned copy (tbuf_shadow). Writes through such a view cannot be redirected. Below the element size the view stays a dummy
+        if (mo % al) {
+            if (mo % (uint64_t)bpb) { RED_ONCE(38, "buffer texture offset %#llx not aligned to its %d-byte elements", (unsigned long long)mo, bpb); return nil; }
+            static int once; if (!once++) MLOG("buffer texture at pool offset %#llx, below Metal's %lu-byte alignment: created there, read/written through aligned staging copies", (unsigned long long)mo, (unsigned long)al);
+        }
+        tbuf_key k; memset(&k, 0, sizeof k); k.buf = mb; k.off = mo; k.width = t->d.width; k.pf = pf;
+        pthread_mutex_lock(&g_smu);
+        uintptr_t s1 = (uintptr_t)nvn_hm_get(&g_tbuf_map, &k);
+        if (s1) {
+            int idx = (int)s1 - 1;
+            tbuf_lru_unlink(idx);
+            tbuf_lru_push_head(idx);
+            id<MTLTexture> hit = (__bridge id<MTLTexture>)g_tbuf_ent[idx].tex;
+            g_tbuf_hits++;
+            pthread_mutex_unlock(&g_smu);
+            return hit;
+        }
+        pthread_mutex_unlock(&g_smu);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)pf width:t->d.width resourceOptions:b.resourceOptions
+                                                                                         usage:tbuf_usage((MTLPixelFormat)pf)];
+        size_t row = ((size_t)t->d.width * bpb + al - 1) / al * al;
+        id<MTLTexture> mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row];
+        if (!mt) { RED_ONCE(39, "cannot create buffer texture: %u elements format %#x", t->d.width, t->d.format); return nil; }
+        res_add(mt);
+        pthread_mutex_lock(&g_smu);
+        uintptr_t s2 = (uintptr_t)nvn_hm_get(&g_tbuf_map, &k);
+        if (s2) {
+            int idx = (int)s2 - 1;
+            tbuf_lru_unlink(idx);
+            tbuf_lru_push_head(idx);
+            id<MTLTexture> hit = (__bridge id<MTLTexture>)g_tbuf_ent[idx].tex;
+            g_tbuf_hits++;
+            pthread_mutex_unlock(&g_smu);
+            defer_obj_release(mt);
+            return hit;
+        }
+        int idx;
+        if (g_tbuf_free >= 0) {
+            idx = g_tbuf_free; g_tbuf_free = g_tbuf_ent[idx].next;
+        } else if (g_tbuf_used < TBUF_CACHE_MAX) {
+            idx = g_tbuf_used++;
+        } else {
+            tbuf_slot_drop_locked(g_tbuf_tail);
+            g_tbuf_evicts++;
+            idx = g_tbuf_free; g_tbuf_free = g_tbuf_ent[idx].next;
+        }
+        g_tbuf_ent[idx] = (tbuf_ent){k, t->pool, (void *)CFBridgingRetain(mt), -1, -1};
+        nvn_hm_put(&g_tbuf_map, &k, (void *)(uintptr_t)(idx + 1));
+        tbuf_lru_push_head(idx);
+        g_tbuf_made++;
+        pthread_mutex_unlock(&g_smu);
+        return mt;
+    }
     id have = tex_get(t->serial);
     if (!packaged && !have && DM_GAME_TEX_DIRTY_UPLOAD && t->mem && on_sub_thread()) { int nvn_ft_written(const tex_t *); packaged = nvn_ft_written(t); }   // first use of a texture the CPU wrote since init without a flush (hle_nvn.c)
     if (packaged) {
@@ -2797,30 +2924,6 @@ static id<MTLTexture> tex_mtl_(const tex_t *ct) {
         return pk->view ? pk->view : pk->tex;
     }
     if (have) return have;
-    if (t->d.target == 10) {   // Buffer texture (TARGET_BUFFER): create the texture-buffer view directly on the memory pool buffer (zero copy; the GPU reads the pool's current content at execution time, same as NVN semantics)
-        uint32_t pf = 0; uint8_t swz[4]; int bw, bh, bpb = nvn_fmt_bpb(t->d.format, &bw, &bh);
-        void *mb; uint64_t mo;
-        if (!nvn_fmt_to_mtl(t->d.format, &pf, swz) || !pf || !bpb) { RED_ONCE(36, "buffer texture format %#x not mapped", t->d.format); return nil; }
-        if (!t->mem || !mtl_addr((uint64_t)t->mem, (uint64_t)t->d.width * bpb, &mb, &mo)) { RED_ONCE(37, "buffer texture storage is not in a memory pool"); return nil; }
-        id<MTLBuffer> b = (__bridge id<MTLBuffer>)mb;
-        NSUInteger al = [g_dev minimumLinearTextureAlignmentForPixelFormat:(MTLPixelFormat)pf];
-        // Metal requires 16-byte alignment for texture buffer views (minimumTextureBufferAlignmentForPixelFormat), and an Apple GPU addresses such a view from the 16-byte boundary below its
-        // offset (measured on an M4 Pro: R32Float views at offsets 4, 8 and 12 read elements 0, 0 and 0 instead of 1, 2 and 3, shared and private buffers, bound directly or in an argument
-        // buffer). Unreal puts buffer textures at 4-, 8- and 12-byte offsets in its pools (Octopath Traveler 0: offset 0x168; FINAL FANTASY RESONANCE's particle data), so the view is created
-        // there and shaders read it through an aligned copy (tbuf_shadow). Writes through such a view cannot be redirected. Below the element size the view stays a dummy
-        if (mo % al) {
-            if (mo % (uint64_t)bpb) { RED_ONCE(38, "buffer texture offset %#llx not aligned to its %d-byte elements", (unsigned long long)mo, bpb); return nil; }
-            static int once; if (!once++) MLOG("buffer texture at pool offset %#llx, below Metal's %lu-byte alignment: created there, read/written through aligned staging copies", (unsigned long long)mo, (unsigned long)al);
-        }
-        MTLTextureDescriptor *d = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)pf width:t->d.width resourceOptions:b.resourceOptions
-                                                                                         usage:MTLTextureUsageShaderRead | img_usage(t, (MTLPixelFormat)pf) | MTLTextureUsagePixelFormatView];
-        size_t row = ((size_t)t->d.width * bpb + al - 1) / al * al;
-        id<MTLTexture> mt = [b newTextureWithDescriptor:d offset:mo bytesPerRow:row];
-        if (!mt) { RED_ONCE(39, "cannot create buffer texture: %u elements format %#x", t->d.width, t->d.format); return nil; }
-        res_add(mt);
-        tex_put(t->serial, mt);
-        return mt;
-    }
     alias_key ak = alias_key_for(t);
     pthread_mutex_lock(&g_smu);
     id shared = hm_get_id(&g_alias, &ak);
@@ -4235,7 +4338,9 @@ static void vc_put(uint64_t ser, const void *pool, const vc_key *k, id<MTLTextur
 }
 void mtl_vc_drop(uint64_t ser) { os_unfair_lock_lock(&g_rmu); vc_set *s = nvn_hm_del(&g_vc, &ser); if (s) vc_set_free(s); os_unfair_lock_unlock(&g_rmu); }
 void mtl_vc_stats(unsigned *n, uint64_t *hit, uint64_t *made) { os_unfair_lock_lock(&g_rmu); *n = g_vc.n; *hit = g_vc_hit; *made = g_vc_new; os_unfair_lock_unlock(&g_rmu); }
+static void tb2_drop_pool_locked(const void *pool);
 static void vc_drop_pool(const void *pool) {   // caller holds g_rmu
+    tb2_drop_pool_locked(pool);
     for (uint32_t i = 0; i < g_vc.cap;) {   // a deletion shifts later entries back into slot i: look at it again
         vc_set *s = g_vc.vals[i];
         if (s && s->pool == pool) { uint64_t ser; memcpy(&ser, g_vc.keys + (size_t)i * 8, 8); nvn_hm_del(&g_vc, &ser); vc_set_free(s); }
@@ -4244,20 +4349,68 @@ static void vc_drop_pool(const void *pool) {   // caller holds g_rmu
 }
 // A texture buffer bound to a slot whose 1D integer fetches the translator made 2D reads of rows of NVN_TBUF_ROW texels (nvn_refl f1d; Program.cs RecordTexelFetch1D): a linear 2D texture of
 // such rows over the same pool memory, so the shader reads the buffer. Maxwell reads 1D textures and texture buffers with the same instruction and the descriptor decides; without a type
-// answer the translator read them as 2D, and Age of Calamity's light and decal lists (and Three Houses' lighting) read the dummy texture, zeros. Kept with the texture's views (vc_set),
-// checked against the buffer texture it was made from. Caller holds g_rmu
+// answer the translator read them as 2D, and Age of Calamity's light and decal lists (and Three Houses' lighting) read the dummy texture, zeros. Bounded LRU keyed by (buf, off, width, pf)
+// under g_rmu, so transient buffer descriptors recycled without nvnTextureFinalize never flood g_vc or g_res. Caller holds g_rmu
+enum { TB2_CACHE_MAX = 2048 };
+typedef struct { void *buf; uint64_t off; uint32_t width, pf; } tb2_key;
+typedef struct { tb2_key k; const void *pool; void *v; uint64_t rid; int prev, next; } tb2_ent;
+static nvn_hmap g_tb2_map = {.klen = sizeof(tb2_key)};   // tb2_key -> (void *)(uintptr_t)(idx + 1), under g_rmu
+static tb2_ent g_tb2_ent[TB2_CACHE_MAX];
+static int g_tb2_head = -1, g_tb2_tail = -1, g_tb2_free = -1, g_tb2_used = 0;
+static void tb2_lru_unlink(int idx) {   // caller holds g_rmu
+    int p = g_tb2_ent[idx].prev, n = g_tb2_ent[idx].next;
+    if (p >= 0) g_tb2_ent[p].next = n; else g_tb2_head = n;
+    if (n >= 0) g_tb2_ent[n].prev = p; else g_tb2_tail = p;
+    g_tb2_ent[idx].prev = g_tb2_ent[idx].next = -1;
+}
+static void tb2_lru_push_head(int idx) {   // caller holds g_rmu
+    g_tb2_ent[idx].prev = -1;
+    g_tb2_ent[idx].next = g_tb2_head;
+    if (g_tb2_head >= 0) g_tb2_ent[g_tb2_head].prev = idx; else g_tb2_tail = idx;
+    g_tb2_head = idx;
+}
+static void tb2_slot_drop_locked(int idx) {   // caller holds g_rmu
+    nvn_hm_del(&g_tb2_map, &g_tb2_ent[idx].k);
+    tb2_lru_unlink(idx);
+    defer_obj_release((__bridge id)g_tb2_ent[idx].v);
+    CFRelease(g_tb2_ent[idx].v);
+    g_tb2_ent[idx].v = NULL; g_tb2_ent[idx].pool = NULL; g_tb2_ent[idx].rid = 0;
+    g_tb2_ent[idx].next = g_tb2_free; g_tb2_free = idx;
+}
+static void tb2_drop_pool_locked(const void *pool) {   // caller holds g_rmu
+    for (int i = g_tb2_head; i >= 0; ) {
+        int nx = g_tb2_ent[i].next;
+        if (g_tb2_ent[i].pool == pool) tb2_slot_drop_locked(i);
+        i = nx;
+    }
+}
+static void tb2_drop_buf(const void *buf) {
+    os_unfair_lock_lock(&g_rmu);
+    for (int i = g_tb2_head; i >= 0; ) {
+        int nx = g_tb2_ent[i].next;
+        if (g_tb2_ent[i].k.buf == buf) tb2_slot_drop_locked(i);
+        i = nx;
+    }
+    os_unfair_lock_unlock(&g_rmu);
+}
 static uint64_t g_tb2_binds, g_tb2_made, g_tb2_fail;
 static id<MTLTexture> tbuf_rows_shadow(id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t row, uint64_t *rid);
 static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, uint64_t *rid) {
     if (tid <= 0 || tid >= g_ntreg || !g_treg[tid].ok) return nil;
-    const tex_t *tt = &g_treg[tid].t; uint64_t ser = tt->serial;
-    vc_set *s = nvn_hm_get(&g_vc, &ser);
-    if (s && s->rows && s->rows_of == (__bridge void *)t) {   // rows_of is not retained: a texture made since at the same address must also match the buffer the rows hold, their offset, format and element count
-        id<MTLTexture> rv = (__bridge id<MTLTexture>)s->rows;
-        if (rv.buffer == t.buffer && rv.bufferOffset == t.bufferOffset && rv.pixelFormat == t.pixelFormat && s->rows_n == t.width) { g_tb2_binds++; *rid = s->rows_rid; return rv; }
-    }
+    const tex_t *tt = &g_treg[tid].t;
     id<MTLTexture> root = t; while (root.parentTexture) root = root.parentTexture;
-    id<MTLBuffer> buf = root.buffer; int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), w, h, row;
+    id<MTLBuffer> buf = root.buffer;
+    tb2_key k; memset(&k, 0, sizeof k); k.buf = (__bridge void *)buf; k.off = (uint64_t)root.bufferOffset; k.width = (uint32_t)t.width; k.pf = (uint32_t)t.pixelFormat;
+    uintptr_t s1 = buf ? (uintptr_t)nvn_hm_get(&g_tb2_map, &k) : 0;
+    if (s1) {
+        int idx = (int)s1 - 1;
+        tb2_lru_unlink(idx);
+        tb2_lru_push_head(idx);
+        g_tb2_binds++;
+        *rid = g_tb2_ent[idx].rid;
+        return (__bridge id<MTLTexture>)g_tb2_ent[idx].v;
+    }
+    int bw, bh; uint32_t bpb = (uint32_t)nvn_fmt_bpb(tt->d.format, &bw, &bh), w, h, row;
     NSUInteger al = [g_dev minimumLinearTextureAlignmentForPixelFormat:t.pixelFormat];
     int ok = buf && bw == 1 && bh == 1 && nvn_tbuf_rows(t.width, bpb, (uint32_t)al, &w, &h, &row);
     if (ok && (root.bufferOffset % al)) {
@@ -4268,16 +4421,26 @@ static id<MTLTexture> tbuf_as_2d(int tid, id<MTLTexture> t, uint64_t *rid) {
         if (!g_tb2_fail++) MLOG("[RED] texture buffer (texture ID %d, %lu elements of format %#x at pool offset %lu) has no 2D-row form for a wrapped 1D fetch: the slot reads 0", tid, (unsigned long)t.width, tt->d.format, (unsigned long)root.bufferOffset);
         return nil;
     }
-    while (h > 1 && t.bufferOffset + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
+    while (h > 1 && root.bufferOffset + (uint64_t)row * h > buf.length) h--;   // a last row running past the pool buffer: reads beyond it are undefined anyway
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:t.pixelFormat width:w height:h mipmapped:NO];
     d.resourceOptions = buf.resourceOptions; d.usage = MTLTextureUsageShaderRead;
-    id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:t.bufferOffset bytesPerRow:row];
-    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)t.bufferOffset); return nil; }
+    id<MTLTexture> v = [buf newTextureWithDescriptor:d offset:root.bufferOffset bytesPerRow:row];
+    if (!v) { if (!g_tb2_fail++) MLOG("[RED] cannot create the 2D-row form of a texture buffer: %ux%u format %lu row %u bytes at pool offset %lu", w, h, (unsigned long)t.pixelFormat, row, (unsigned long)root.bufferOffset); return nil; }
     if (!g_tb2_made++) MLOG("texture buffer read by wrapped 1D fetches: bound as %ux%u rows of %u bytes (texture ID %d, %lu elements; first case)", w, h, row, tid, (unsigned long)t.width);
     res_add(v);
     *rid = v.gpuResourceID._impl; g_tb2_binds++;
-    if ((s = vc_set_for(ser, tt->pool))) { vc_rows_drop(s); s->rows = (void *)CFBridgingRetain(v); s->rows_of = (__bridge void *)t; s->rows_rid = *rid; s->rows_n = t.width; }
-    else defer_obj_release(v);   // a finalized texture's last reads: released once this submission is done
+    int idx;
+    if (g_tb2_free >= 0) {
+        idx = g_tb2_free; g_tb2_free = g_tb2_ent[idx].next;
+    } else if (g_tb2_used < TB2_CACHE_MAX) {
+        idx = g_tb2_used++;
+    } else {
+        tb2_slot_drop_locked(g_tb2_tail);
+        idx = g_tb2_free; g_tb2_free = g_tb2_ent[idx].next;
+    }
+    g_tb2_ent[idx] = (tb2_ent){k, tt->pool, (void *)CFBridgingRetain(v), *rid, -1, -1};
+    nvn_hm_put(&g_tb2_map, &k, (void *)(uintptr_t)(idx + 1));
+    tb2_lru_push_head(idx);
     return v;
 }
 void mtl_tb2_stats(uint64_t *binds, uint64_t *made, uint64_t *fail) { *binds = g_tb2_binds; *made = g_tb2_made; *fail = g_tb2_fail; }
@@ -6731,7 +6894,7 @@ static void image_prepare(NvProg *pr, unsigned stages) {
             // The actual image binding is image intent too: some engines write a descriptor with RegisterTexture and use its handle in an image slot.
             tex_t image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
             id<MTLTexture> base = tex_mtl(&image); while (base.parentTexture) base = base.parentTexture;
-            int upgrade = base && !(base.usage & MTLTextureUsageShaderWrite);
+            int upgrade = base && !(base.usage & MTLTextureUsageShaderWrite) && !(base.textureType == MTLTextureTypeTextureBuffer && base.pixelFormat == MTLPixelFormatBGRA8Unorm);
             os_unfair_lock_unlock(&g_rmu);
             if (!upgrade) continue;
             rp_end();
@@ -6740,7 +6903,7 @@ static void image_prepare(NvProg *pr, unsigned stages) {
             if (tid < g_ntreg && g_treg[tid].ok) {
                 image = g_treg[tid].t; image.d.flags |= NVN_TEXTURE_FLAGS_IMAGE;
                 base = tex_mtl(&image); while (base.parentTexture) base = base.parentTexture;
-                if (base && !(base.usage & MTLTextureUsageShaderWrite)) {
+                if (base && !(base.usage & MTLTextureUsageShaderWrite) && !(base.textureType == MTLTextureTypeTextureBuffer && base.pixelFormat == MTLPixelFormatBGRA8Unorm)) {
                     tex_upgrade(&image, base, img_usage(&image, base.pixelFormat), base.pixelFormat);
                     args_dirty_all();
                 }
